@@ -52,22 +52,28 @@ impl LshIndex {
 
     /// Find optimal band/row parameters for the given threshold.
     ///
-    /// Returns (num_bands, rows_per_band) that best matches the target threshold.
+    /// Returns (num_bands, rows_per_band) with `b * r <= n` that best matches
+    /// the target threshold.
     fn optimize_params(n: usize, t: f64) -> (usize, usize) {
+        if n == 0 {
+            return (1, 0);
+        }
+
         let mut best = (1, n);
         let mut best_diff = f64::MAX;
 
         for b in 1..=n {
-            if n % b == 0 {
-                let r = n / b;
-                // Threshold where P(candidate) ≈ 0.5
-                // The S-curve threshold is approximately (1/b)^(1/r)
-                let estimated_t = (1.0 / b as f64).powf(1.0 / r as f64);
-                let diff = (estimated_t - t).abs();
-                if diff < best_diff {
-                    best = (b, r);
-                    best_diff = diff;
-                }
+            let r = n / b;
+            if r == 0 {
+                continue;
+            }
+            // Threshold where P(candidate) ≈ 0.5
+            // The S-curve threshold is approximately (1/b)^(1/r)
+            let estimated_t = (1.0 / b as f64).powf(1.0 / r as f64);
+            let diff = (estimated_t - t).abs();
+            if diff < best_diff {
+                best = (b, r);
+                best_diff = diff;
             }
         }
 
@@ -243,12 +249,18 @@ mod tests {
         // Test that with_threshold creates appropriate parameters
         let index = LshIndex::with_threshold(128, 0.85);
 
-        assert_eq!(index.num_bands() * index.rows_per_band(), 128);
-
-        // For 0.85 threshold, typical params are around b=20, r=6 or similar
-        // Just verify the configuration is reasonable
+        assert!(index.num_bands() * index.rows_per_band() <= 128);
         assert!(index.num_bands() > 0);
         assert!(index.rows_per_band() > 0);
+
+        // S-curve threshold (1/b)^(1/r) should closely match 0.85
+        let estimated_t = (1.0 / index.num_bands() as f64).powf(1.0 / index.rows_per_band() as f64);
+        assert!(
+            (estimated_t - 0.85).abs() < 0.01,
+            "Expected estimated threshold near 0.85, got {estimated_t} (b={}, r={})",
+            index.num_bands(),
+            index.rows_per_band()
+        );
     }
 
     #[test]
@@ -320,12 +332,21 @@ mod tests {
 
     #[test]
     fn test_optimize_params() {
-        // Test various thresholds produce valid configurations
+        // Test various thresholds produce valid configurations with tight S-curve fit
         for threshold in [0.5, 0.7, 0.85, 0.9, 0.95] {
             let (b, r) = LshIndex::optimize_params(128, threshold);
-            assert_eq!(b * r, 128, "b * r should equal num_permutations");
+            assert!(
+                b * r <= 128,
+                "b * r ({}) should not exceed num_permutations (128)",
+                b * r
+            );
             assert!(b > 0);
             assert!(r > 0);
+            let estimated_t = (1.0 / b as f64).powf(1.0 / r as f64);
+            assert!(
+                (estimated_t - threshold).abs() < 0.03,
+                "For threshold={threshold}, got b={b}, r={r} (estimated_t={estimated_t})"
+            );
         }
     }
 

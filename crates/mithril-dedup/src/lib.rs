@@ -261,7 +261,11 @@ impl Deduplicator {
                 total_documents: texts.len(),
                 unique_documents: texts.len() - remove_indices.len(),
                 duplicate_count: remove_indices.len(),
-                duplicate_ratio: remove_indices.len() as f64 / texts.len() as f64,
+                duplicate_ratio: if texts.is_empty() {
+                    0.0
+                } else {
+                    remove_indices.len() as f64 / texts.len() as f64
+                },
                 cluster_count: clusters.len(),
                 candidate_pairs: candidate_count,
                 verified_pairs: verified_count,
@@ -407,7 +411,25 @@ mod tests {
 
         assert_eq!(result.stats.total_documents, 0);
         assert_eq!(result.stats.duplicate_count, 0);
+        assert!(!result.stats.duplicate_ratio.is_nan());
+        assert_eq!(result.stats.duplicate_ratio, 0.0);
         assert!(result.keep_indices.is_empty());
+    }
+
+    #[test]
+    fn test_dedup_case_insensitive() {
+        let dedup = Deduplicator::default();
+        let texts = vec![
+            "The quick brown fox jumps over the lazy dog",
+            "THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG",
+            "A completely different document with unique content",
+        ];
+
+        let result = dedup.deduplicate_texts(&texts);
+
+        assert_eq!(result.stats.total_documents, 3);
+        assert_eq!(result.stats.duplicate_count, 1);
+        assert_eq!(result.keep_indices.len(), 2);
     }
 
     #[test]
