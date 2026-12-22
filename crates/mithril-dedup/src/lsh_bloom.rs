@@ -149,20 +149,28 @@ impl LshBloomIndex {
     }
 
     /// Find optimal band/row parameters for the given threshold.
+    ///
+    /// Allows `b * r <= n` so power-of-2 signature sizes like 128 closely match
+    /// arbitrary thresholds.
     fn optimize_params(n: usize, t: f64) -> (usize, usize) {
+        if n == 0 {
+            return (1, 0);
+        }
+
         let mut best = (1, n);
         let mut best_diff = f64::MAX;
 
         for b in 1..=n {
-            if n % b == 0 {
-                let r = n / b;
-                // S-curve threshold: (1/b)^(1/r)
-                let estimated_t = (1.0 / b as f64).powf(1.0 / r as f64);
-                let diff = (estimated_t - t).abs();
-                if diff < best_diff {
-                    best = (b, r);
-                    best_diff = diff;
-                }
+            let r = n / b;
+            if r == 0 {
+                continue;
+            }
+            // S-curve threshold: (1/b)^(1/r)
+            let estimated_t = (1.0 / b as f64).powf(1.0 / r as f64);
+            let diff = (estimated_t - t).abs();
+            if diff < best_diff {
+                best = (b, r);
+                best_diff = diff;
             }
         }
 
@@ -254,8 +262,11 @@ impl LshBloomIndex {
     /// Estimate memory usage in bytes.
     #[must_use]
     pub fn memory_usage(&self) -> usize {
-        // Each Bloom filter uses bitmap_bits / 8 bytes
-        self.filters.iter().map(|f| f.bitmap().len() / 8).sum()
+        // Each Bloom filter uses ceil(number_of_bits / 8) bytes
+        self.filters
+            .iter()
+            .map(|f| (f.number_of_bits() as usize).div_ceil(8))
+            .sum()
     }
 
     /// Clear the index.
@@ -621,9 +632,17 @@ mod tests {
     fn test_lsh_bloom_with_threshold() {
         let index = LshBloomIndex::with_threshold(128, 0.85, 100_000, 0.001);
 
-        assert_eq!(index.num_bands() * index.rows_per_band(), 128);
+        assert!(index.num_bands() * index.rows_per_band() <= 128);
         assert!(index.num_bands() > 0);
         assert!(index.rows_per_band() > 0);
+
+        let estimated_t = (1.0 / index.num_bands() as f64).powf(1.0 / index.rows_per_band() as f64);
+        assert!(
+            (estimated_t - 0.85).abs() < 0.01,
+            "Expected estimated threshold near 0.85, got {estimated_t} (b={}, r={})",
+            index.num_bands(),
+            index.rows_per_band()
+        );
     }
 
     #[test]
@@ -645,10 +664,16 @@ mod tests {
         let index = LshBloomIndex::new(20, 6, 1_000_000, 0.001);
         let memory = index.memory_usage();
 
-        // Should be much less than HashMap equivalent
-        // HashMap would need ~20 * 1M * 48 bytes = ~960 MB
-        // Bloom should be around 10-20 MB depending on FP rate
-        assert!(memory < 100_000_000, "Memory usage should be reasonable");
+        // Should match actual bitmap byte size without 8x underreporting
+        let actual_bytes: usize = index.filters.iter().map(|f| f.bitmap().len()).sum();
+        assert_eq!(memory, actual_bytes);
+
+        // 20 bands * ~1.8 MB/band = ~36 MB (much less than ~960 MB HashMap)
+        assert!(
+            memory > 30_000_000 && memory < 50_000_000,
+            "Expected ~36 MB for 20 bands @ 1M items / 0.001 FP, got {} bytes",
+            memory
+        );
     }
 
     #[test]
@@ -694,7 +719,7 @@ mod tests {
             .fp_rate(0.0001)
             .build();
 
-        assert!(index.num_bands() * index.rows_per_band() == 256);
+        assert!(index.num_bands() * index.rows_per_band() <= 256);
     }
 
     #[test]

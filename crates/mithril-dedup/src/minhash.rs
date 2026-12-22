@@ -132,7 +132,8 @@ impl MinHasher {
     #[must_use]
     pub fn tokenize(&self, text: &str) -> HashSet<u64> {
         // Normalize: lowercase and split on whitespace
-        let words: Vec<&str> = text.split_whitespace().collect();
+        let normalized = text.to_lowercase();
+        let words: Vec<&str> = normalized.split_whitespace().collect();
 
         if words.len() < self.ngram_size {
             // If fewer words than ngram_size, use the whole text as one shingle
@@ -335,5 +336,27 @@ mod tests {
         assert_eq!(sig.len(), 128);
         // Values should not all be u64::MAX since we have tokens
         assert!(!sig.values.iter().all(|&v| v == u64::MAX));
+    }
+
+    #[test]
+    fn test_minhash_case_insensitive() {
+        let hasher = MinHasher::new(128);
+        let sig_lower = hasher.signature_from_text("the quick brown fox jumps over the lazy dog");
+        let sig_upper = hasher.signature_from_text("THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG");
+        let sig_mixed = hasher.signature_from_text("The Quick Brown Fox Jumps Over The Lazy Dog");
+
+        assert_eq!(sig_lower, sig_upper);
+        assert_eq!(sig_lower, sig_mixed);
+        assert!((MinHasher::similarity(&sig_lower, &sig_upper) - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_minhash_whitespace_only_document() {
+        let hasher = MinHasher::new(128);
+        let sig_empty = hasher.signature_from_text("");
+        let sig_ws = hasher.signature_from_text("   \t\n  ");
+
+        assert_eq!(sig_empty, sig_ws);
+        assert!(sig_ws.values.iter().all(|&v| v == u64::MAX));
     }
 }
