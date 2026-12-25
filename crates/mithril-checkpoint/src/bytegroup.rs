@@ -142,8 +142,9 @@ pub fn byte_ungroup_fp32(data: &[u8]) -> Vec<u8> {
 
 /// Parallel byte grouping for bf16/fp16 data.
 ///
-/// Uses rayon for parallel processing on large data. Falls back to sequential
-/// for data smaller than [`PARALLEL_THRESHOLD`].
+/// Uses rayon with cache-friendly 64KB chunks in a single input pass so each
+/// thread reads contiguous input once and LLVM can vectorize the 2-way deinterleave.
+/// Falls back to sequential for data smaller than [`PARALLEL_THRESHOLD`].
 ///
 /// # Panics
 /// Panics if data length is not even.
@@ -157,28 +158,30 @@ pub fn byte_group_bf16_par(data: &[u8]) -> Vec<u8> {
         "Data length must be even for bf16 grouping"
     );
 
+    const CHUNK_ELEMS: usize = 32 * 1024; // 64KB input per task
+
     let n = data.len() / 2;
     let mut grouped = vec![0u8; data.len()];
-
-    // Split into high and low byte sections
     let (high, low) = grouped.split_at_mut(n);
 
-    // Fill high bytes in parallel
-    high.par_iter_mut()
+    high.par_chunks_mut(CHUNK_ELEMS)
+        .zip(low.par_chunks_mut(CHUNK_ELEMS))
         .enumerate()
-        .for_each(|(i, byte)| *byte = data[i * 2]);
-
-    // Fill low bytes in parallel
-    low.par_iter_mut()
-        .enumerate()
-        .for_each(|(i, byte)| *byte = data[i * 2 + 1]);
+        .for_each(|(chunk_idx, (hi_chunk, lo_chunk))| {
+            let src_start = chunk_idx * CHUNK_ELEMS * 2;
+            let src = &data[src_start..src_start + hi_chunk.len() * 2];
+            for (i, pair) in src.chunks_exact(2).enumerate() {
+                hi_chunk[i] = pair[0];
+                lo_chunk[i] = pair[1];
+            }
+        });
 
     grouped
 }
 
 /// Parallel byte ungrouping for bf16/fp16 data.
 ///
-/// Uses rayon for parallel processing on large data. Falls back to sequential
+/// Uses rayon with cache-friendly 64KB chunks. Falls back to sequential
 /// for data smaller than [`PARALLEL_THRESHOLD`].
 ///
 /// # Panics
@@ -193,16 +196,24 @@ pub fn byte_ungroup_bf16_par(data: &[u8]) -> Vec<u8> {
         "Data length must be even for bf16 ungrouping"
     );
 
+    const CHUNK_BYTES: usize = 64 * 1024; // 32K elements per task
+
     let n = data.len() / 2;
+    let (high, low) = data.split_at(n);
     let mut ungrouped = vec![0u8; data.len()];
 
-    // Each pair of output bytes can be filled independently
     ungrouped
-        .par_chunks_mut(2)
+        .par_chunks_mut(CHUNK_BYTES)
         .enumerate()
-        .for_each(|(i, chunk)| {
-            chunk[0] = data[i]; // high byte from first half
-            chunk[1] = data[n + i]; // low byte from second half
+        .for_each(|(chunk_idx, out_chunk)| {
+            let elem_start = chunk_idx * (CHUNK_BYTES / 2);
+            let elem_count = out_chunk.len() / 2;
+            let hi = &high[elem_start..elem_start + elem_count];
+            let lo = &low[elem_start..elem_start + elem_count];
+            for (i, pair) in out_chunk.chunks_exact_mut(2).enumerate() {
+                pair[0] = hi[i];
+                pair[1] = lo[i];
+            }
         });
 
     ungrouped
@@ -210,8 +221,8 @@ pub fn byte_ungroup_bf16_par(data: &[u8]) -> Vec<u8> {
 
 /// Parallel byte grouping for fp32 data.
 ///
-/// Uses rayon for parallel processing on large data. Falls back to sequential
-/// for data smaller than [`PARALLEL_THRESHOLD`].
+/// Uses rayon with cache-friendly chunks in a single input pass.
+/// Falls back to sequential for data smaller than [`PARALLEL_THRESHOLD`].
 ///
 /// # Panics
 /// Panics if data length is not a multiple of 4.
@@ -225,48 +236,38 @@ pub fn byte_group_fp32_par(data: &[u8]) -> Vec<u8> {
         "Data length must be multiple of 4 for fp32 grouping"
     );
 
+    const CHUNK_ELEMS: usize = 16 * 1024; // 64KB input per task
+
     let n = data.len() / 4;
     let mut grouped = vec![0u8; data.len()];
 
-    // Split output into 4 sections, one per byte position
     let (section0, rest) = grouped.split_at_mut(n);
     let (section1, rest) = rest.split_at_mut(n);
     let (section2, section3) = rest.split_at_mut(n);
 
-    // Fill each section in parallel
-    rayon::scope(|s| {
-        s.spawn(|_| {
-            section0
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(i, byte)| *byte = data[i * 4]);
+    section0
+        .par_chunks_mut(CHUNK_ELEMS)
+        .zip(section1.par_chunks_mut(CHUNK_ELEMS))
+        .zip(section2.par_chunks_mut(CHUNK_ELEMS))
+        .zip(section3.par_chunks_mut(CHUNK_ELEMS))
+        .enumerate()
+        .for_each(|(chunk_idx, (((s0, s1), s2), s3))| {
+            let src_start = chunk_idx * CHUNK_ELEMS * 4;
+            let src = &data[src_start..src_start + s0.len() * 4];
+            for (i, quad) in src.chunks_exact(4).enumerate() {
+                s0[i] = quad[0];
+                s1[i] = quad[1];
+                s2[i] = quad[2];
+                s3[i] = quad[3];
+            }
         });
-        s.spawn(|_| {
-            section1
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(i, byte)| *byte = data[i * 4 + 1]);
-        });
-        s.spawn(|_| {
-            section2
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(i, byte)| *byte = data[i * 4 + 2]);
-        });
-        s.spawn(|_| {
-            section3
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(i, byte)| *byte = data[i * 4 + 3]);
-        });
-    });
 
     grouped
 }
 
 /// Parallel byte ungrouping for fp32 data.
 ///
-/// Uses rayon for parallel processing on large data. Falls back to sequential
+/// Uses rayon with cache-friendly 64KB chunks. Falls back to sequential
 /// for data smaller than [`PARALLEL_THRESHOLD`].
 ///
 /// # Panics
@@ -281,18 +282,30 @@ pub fn byte_ungroup_fp32_par(data: &[u8]) -> Vec<u8> {
         "Data length must be multiple of 4 for fp32 ungrouping"
     );
 
+    const CHUNK_BYTES: usize = 64 * 1024; // 16K elements per task
+
     let n = data.len() / 4;
+    let (s0, rest) = data.split_at(n);
+    let (s1, rest) = rest.split_at(n);
+    let (s2, s3) = rest.split_at(n);
     let mut ungrouped = vec![0u8; data.len()];
 
-    // Each 4-byte group can be filled independently
     ungrouped
-        .par_chunks_mut(4)
+        .par_chunks_mut(CHUNK_BYTES)
         .enumerate()
-        .for_each(|(i, chunk)| {
-            chunk[0] = data[i]; // byte 0 from section 0
-            chunk[1] = data[n + i]; // byte 1 from section 1
-            chunk[2] = data[2 * n + i]; // byte 2 from section 2
-            chunk[3] = data[3 * n + i]; // byte 3 from section 3
+        .for_each(|(chunk_idx, out_chunk)| {
+            let elem_start = chunk_idx * (CHUNK_BYTES / 4);
+            let elem_count = out_chunk.len() / 4;
+            let p0 = &s0[elem_start..elem_start + elem_count];
+            let p1 = &s1[elem_start..elem_start + elem_count];
+            let p2 = &s2[elem_start..elem_start + elem_count];
+            let p3 = &s3[elem_start..elem_start + elem_count];
+            for (i, quad) in out_chunk.chunks_exact_mut(4).enumerate() {
+                quad[0] = p0[i];
+                quad[1] = p1[i];
+                quad[2] = p2[i];
+                quad[3] = p3[i];
+            }
         });
 
     ungrouped
@@ -338,6 +351,208 @@ pub fn byte_ungroup_fp32_auto(data: &[u8]) -> Vec<u8> {
     } else {
         byte_ungroup_fp32(data)
     }
+}
+
+// ============================================================================
+// ZipNN-style Exponent-Aligned Bit-Rotation Byte Grouping (arXiv:2411.05239)
+// ============================================================================
+//
+// In IEEE-754 BF16 (`1 sign | 8 exp | 7 mantissa`) and FP32 (`1 sign | 8 exp | 23 mantissa`),
+// the 8-bit exponent straddles a byte boundary because the sign bit occupies the MSB.
+// Rotating each element left by 1 bit (`v.rotate_left(1)`) packs all 8 exponent bits cleanly
+// into the most-significant byte `[exp[7:0]]` and moves the sign bit to the LSB of the
+// mantissa plane `[mantissa..., sign]`. This eliminates sign-bit splitting of the exponent
+// alphabet and keeps `exp[0]` out of the high-entropy mantissa plane.
+
+/// Exponent-aligned byte grouping for BF16 (`rotate_left(1)` then split into `[exp_plane, mant_sign_plane]`).
+///
+/// Output layout: `[exp_0, exp_1, ..., exp_{n-1}, mant_sign_0, mant_sign_1, ..., mant_sign_{n-1}]`.
+///
+/// # Panics
+/// Panics if data length is not even.
+pub fn byte_group_bf16_exponent_aligned(data: &[u8]) -> Vec<u8> {
+    assert!(
+        data.len() % 2 == 0,
+        "Data length must be even for bf16 exponent-aligned grouping"
+    );
+
+    let n = data.len() / 2;
+    let mut grouped = vec![0u8; data.len()];
+    let (exp_plane, mant_plane) = grouped.split_at_mut(n);
+
+    if data.len() >= PARALLEL_THRESHOLD {
+        const CHUNK_ELEMS: usize = 32 * 1024;
+        exp_plane
+            .par_chunks_mut(CHUNK_ELEMS)
+            .zip(mant_plane.par_chunks_mut(CHUNK_ELEMS))
+            .enumerate()
+            .for_each(|(chunk_idx, (exp_c, mant_c))| {
+                let src_start = chunk_idx * CHUNK_ELEMS * 2;
+                let src = &data[src_start..src_start + exp_c.len() * 2];
+                for (i, pair) in src.chunks_exact(2).enumerate() {
+                    let rot = u16::from_le_bytes([pair[0], pair[1]]).rotate_left(1);
+                    let bytes = rot.to_le_bytes();
+                    exp_c[i] = bytes[1]; // pure 8-bit exponent
+                    mant_c[i] = bytes[0]; // 7-bit mantissa + sign bit
+                }
+            });
+    } else {
+        for (i, pair) in data.chunks_exact(2).enumerate() {
+            let rot = u16::from_le_bytes([pair[0], pair[1]]).rotate_left(1);
+            let bytes = rot.to_le_bytes();
+            exp_plane[i] = bytes[1];
+            mant_plane[i] = bytes[0];
+        }
+    }
+
+    grouped
+}
+
+/// Inverse of [`byte_group_bf16_exponent_aligned`].
+///
+/// # Panics
+/// Panics if data length is not even.
+pub fn byte_ungroup_bf16_exponent_aligned(data: &[u8]) -> Vec<u8> {
+    assert!(
+        data.len() % 2 == 0,
+        "Data length must be even for bf16 exponent-aligned ungrouping"
+    );
+
+    let n = data.len() / 2;
+    let (exp_plane, mant_plane) = data.split_at(n);
+    let mut ungrouped = vec![0u8; data.len()];
+
+    if data.len() >= PARALLEL_THRESHOLD {
+        const CHUNK_BYTES: usize = 64 * 1024;
+        ungrouped
+            .par_chunks_mut(CHUNK_BYTES)
+            .enumerate()
+            .for_each(|(chunk_idx, out_chunk)| {
+                let elem_start = chunk_idx * (CHUNK_BYTES / 2);
+                let elem_count = out_chunk.len() / 2;
+                let exp_c = &exp_plane[elem_start..elem_start + elem_count];
+                let mant_c = &mant_plane[elem_start..elem_start + elem_count];
+                for (i, pair) in out_chunk.chunks_exact_mut(2).enumerate() {
+                    let val = u16::from_le_bytes([mant_c[i], exp_c[i]]).rotate_right(1);
+                    let bytes = val.to_le_bytes();
+                    pair[0] = bytes[0];
+                    pair[1] = bytes[1];
+                }
+            });
+    } else {
+        for (i, pair) in ungrouped.chunks_exact_mut(2).enumerate() {
+            let val = u16::from_le_bytes([mant_plane[i], exp_plane[i]]).rotate_right(1);
+            let bytes = val.to_le_bytes();
+            pair[0] = bytes[0];
+            pair[1] = bytes[1];
+        }
+    }
+
+    ungrouped
+}
+
+/// Exponent-aligned byte grouping for FP32 (`rotate_left(1)` then split into 4 planes).
+///
+/// Output layout: `[exp_plane (MSB), mant_hi, mant_mid, mant_lo_sign (LSB)]`.
+///
+/// # Panics
+/// Panics if data length is not a multiple of 4.
+pub fn byte_group_fp32_exponent_aligned(data: &[u8]) -> Vec<u8> {
+    assert!(
+        data.len() % 4 == 0,
+        "Data length must be multiple of 4 for fp32 exponent-aligned grouping"
+    );
+
+    let n = data.len() / 4;
+    let mut grouped = vec![0u8; data.len()];
+    let (p_exp, rest) = grouped.split_at_mut(n);
+    let (p_m2, rest) = rest.split_at_mut(n);
+    let (p_m1, p_m0) = rest.split_at_mut(n);
+
+    if data.len() >= PARALLEL_THRESHOLD {
+        const CHUNK_ELEMS: usize = 16 * 1024;
+        p_exp
+            .par_chunks_mut(CHUNK_ELEMS)
+            .zip(p_m2.par_chunks_mut(CHUNK_ELEMS))
+            .zip(p_m1.par_chunks_mut(CHUNK_ELEMS))
+            .zip(p_m0.par_chunks_mut(CHUNK_ELEMS))
+            .enumerate()
+            .for_each(|(chunk_idx, (((pe, pm2), pm1), pm0))| {
+                let src_start = chunk_idx * CHUNK_ELEMS * 4;
+                let src = &data[src_start..src_start + pe.len() * 4];
+                for (i, quad) in src.chunks_exact(4).enumerate() {
+                    let rot = u32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]).rotate_left(1);
+                    let b = rot.to_le_bytes();
+                    pe[i] = b[3]; // pure 8-bit exponent
+                    pm2[i] = b[2];
+                    pm1[i] = b[1];
+                    pm0[i] = b[0]; // lowest mantissa bits + sign bit
+                }
+            });
+    } else {
+        for (i, quad) in data.chunks_exact(4).enumerate() {
+            let rot = u32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]).rotate_left(1);
+            let b = rot.to_le_bytes();
+            p_exp[i] = b[3];
+            p_m2[i] = b[2];
+            p_m1[i] = b[1];
+            p_m0[i] = b[0];
+        }
+    }
+
+    grouped
+}
+
+/// Inverse of [`byte_group_fp32_exponent_aligned`].
+///
+/// # Panics
+/// Panics if data length is not a multiple of 4.
+pub fn byte_ungroup_fp32_exponent_aligned(data: &[u8]) -> Vec<u8> {
+    assert!(
+        data.len() % 4 == 0,
+        "Data length must be multiple of 4 for fp32 exponent-aligned ungrouping"
+    );
+
+    let n = data.len() / 4;
+    let (p_exp, rest) = data.split_at(n);
+    let (p_m2, rest) = rest.split_at(n);
+    let (p_m1, p_m0) = rest.split_at(n);
+    let mut ungrouped = vec![0u8; data.len()];
+
+    if data.len() >= PARALLEL_THRESHOLD {
+        const CHUNK_BYTES: usize = 64 * 1024;
+        ungrouped
+            .par_chunks_mut(CHUNK_BYTES)
+            .enumerate()
+            .for_each(|(chunk_idx, out_chunk)| {
+                let elem_start = chunk_idx * (CHUNK_BYTES / 4);
+                let elem_count = out_chunk.len() / 4;
+                let pe = &p_exp[elem_start..elem_start + elem_count];
+                let pm2 = &p_m2[elem_start..elem_start + elem_count];
+                let pm1 = &p_m1[elem_start..elem_start + elem_count];
+                let pm0 = &p_m0[elem_start..elem_start + elem_count];
+                for (i, quad) in out_chunk.chunks_exact_mut(4).enumerate() {
+                    let val = u32::from_le_bytes([pm0[i], pm1[i], pm2[i], pe[i]]).rotate_right(1);
+                    let b = val.to_le_bytes();
+                    quad[0] = b[0];
+                    quad[1] = b[1];
+                    quad[2] = b[2];
+                    quad[3] = b[3];
+                }
+            });
+    } else {
+        for (i, quad) in ungrouped.chunks_exact_mut(4).enumerate() {
+            let val =
+                u32::from_le_bytes([p_m0[i], p_m1[i], p_m2[i], p_exp[i]]).rotate_right(1);
+            let b = val.to_le_bytes();
+            quad[0] = b[0];
+            quad[1] = b[1];
+            quad[2] = b[2];
+            quad[3] = b[3];
+        }
+    }
+
+    ungrouped
 }
 
 #[cfg(test)]
@@ -549,5 +764,59 @@ mod tests {
         let grouped32 = byte_group_fp32(&data32);
         let ungrouped32 = byte_ungroup_fp32(&grouped32);
         assert_eq!(data32, ungrouped32);
+    }
+
+    #[test]
+    fn test_bf16_exponent_aligned_exhaustive_bijection() {
+        // Test EVERY single possible u16 bit pattern (all 65,536 bf16 values including NaNs/Infs/-0.0)
+        let original: Vec<u8> = (0..=u16::MAX).flat_map(|x| x.to_le_bytes()).collect();
+        let grouped = byte_group_bf16_exponent_aligned(&original);
+        let ungrouped = byte_ungroup_bf16_exponent_aligned(&grouped);
+        assert_eq!(original, ungrouped);
+    }
+
+    #[test]
+    fn test_bf16_exponent_aligned_beats_naive_grouping() {
+        // Signed weights with clustered exponents: exponent alignment removes sign-bit splitting
+        let mut rng_state = 98765u64;
+        let data: Vec<u8> = (0..50_000)
+            .flat_map(|_| {
+                rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let r = (rng_state >> 33) as u16;
+                let exp = 123 + (r % 6) as u8;
+                let sign = ((r >> 8) & 1) as u8;
+                let mant = (r & 0x7F) as u8;
+                let val = ((sign as u16) << 15) | ((exp as u16) << 7) | (mant as u16);
+                val.to_le_bytes()
+            })
+            .collect();
+
+        let naive = byte_group_bf16(&data);
+        let aligned = byte_group_bf16_exponent_aligned(&data);
+
+        let naive_zstd = zstd::encode_all(&naive[..], 3).unwrap();
+        let aligned_zstd = zstd::encode_all(&aligned[..], 3).unwrap();
+
+        assert!(
+            aligned_zstd.len() < naive_zstd.len(),
+            "Exponent-aligned ({} B) should compress strictly better than naive byte grouping ({} B)",
+            aligned_zstd.len(),
+            naive_zstd.len()
+        );
+    }
+
+    #[test]
+    fn test_fp32_exponent_aligned_roundtrip_and_parallel() {
+        let size = ((PARALLEL_THRESHOLD + 4096) / 4) * 4;
+        let original: Vec<u8> = (0..size / 4)
+            .flat_map(|i| {
+                let v = (i as f32 * 0.0001 - 10.0).to_bits();
+                v.to_le_bytes()
+            })
+            .collect();
+
+        let grouped = byte_group_fp32_exponent_aligned(&original);
+        let ungrouped = byte_ungroup_fp32_exponent_aligned(&grouped);
+        assert_eq!(original, ungrouped);
     }
 }

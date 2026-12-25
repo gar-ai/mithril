@@ -3,7 +3,9 @@
 //! Tests full compress/decompress at realistic model sizes.
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use mithril_checkpoint::delta::DeltaEncoder;
+use mithril_checkpoint::delta::{
+    compress_structured_delta, decompress_structured_delta, DeltaEncoder, DeltaEncoding,
+};
 use mithril_checkpoint::pipeline::{CheckpointCompressor, CompressionConfig};
 use mithril_core::types::DType;
 use rand::rngs::StdRng;
@@ -178,6 +180,230 @@ fn bench_xor_chunk_sizes(c: &mut Criterion) {
     group.finish();
 }
 
+/// Generate realistic dense AdamW weight pairs for bf16, fp16, and fp32.
+///
+/// Every weight is nudged by a small gradient update (`~N(0, lr)`), including crossings
+/// across power-of-2 exponent boundaries and zero.
+fn generate_dense_adamw_bf16(rng: &mut StdRng, num_params: usize) -> (Vec<u8>, Vec<u8>) {
+    let mut prev = Vec::with_capacity(num_params * 2);
+    let mut curr = Vec::with_capacity(num_params * 2);
+    for _ in 0..num_params {
+        let w = (rng.gen::<f32>() + rng.gen::<f32>() - 1.0) * 0.08;
+        let w_prev = (w.to_bits() >> 16) as u16;
+        let step = (rng.gen::<f32>() - 0.5) * 6e-4;
+        let w_curr = ((f32::from_bits((w_prev as u32) << 16) + step).to_bits() >> 16) as u16;
+        prev.extend_from_slice(&w_prev.to_le_bytes());
+        curr.extend_from_slice(&w_curr.to_le_bytes());
+    }
+    (prev, curr)
+}
+
+/// Convert `f32` to IEEE-754 binary16 (FP16) bits for realistic benchmark generation.
+#[inline]
+fn f32_to_fp16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+    let mant = (bits >> 13) & 0x03FF;
+    if exp <= 0 {
+        sign
+    } else if exp >= 31 {
+        sign | 0x7C00
+    } else {
+        sign | ((exp as u16) << 10) | (mant as u16)
+    }
+}
+
+fn generate_dense_adamw_fp16(rng: &mut StdRng, num_params: usize) -> (Vec<u8>, Vec<u8>) {
+    let mut prev = Vec::with_capacity(num_params * 2);
+    let mut curr = Vec::with_capacity(num_params * 2);
+    for _ in 0..num_params {
+        let w = (rng.gen::<f32>() + rng.gen::<f32>() - 1.0) * 0.08;
+        let step = (rng.gen::<f32>() - 0.5) * 6e-4;
+        prev.extend_from_slice(&f32_to_fp16_bits(w).to_le_bytes());
+        curr.extend_from_slice(&f32_to_fp16_bits(w + step).to_le_bytes());
+    }
+    (prev, curr)
+}
+
+fn generate_dense_adamw_fp32(rng: &mut StdRng, num_params: usize) -> (Vec<u8>, Vec<u8>) {
+    let mut prev = Vec::with_capacity(num_params * 4);
+    let mut curr = Vec::with_capacity(num_params * 4);
+    for _ in 0..num_params {
+        let w = (rng.gen::<f32>() + rng.gen::<f32>() - 1.0) * 0.05;
+        let step = (rng.gen::<f32>() - 0.5) * 2e-4;
+        prev.extend_from_slice(&w.to_le_bytes());
+        curr.extend_from_slice(&(w + step).to_le_bytes());
+    }
+    (prev, curr)
+}
+
+fn bench_dense_adamw_deltas(c: &mut Criterion) {
+    let mut group = c.benchmark_group("dense_adamw_delta");
+    group.sample_size(20);
+    let compressor = CheckpointCompressor::new(CompressionConfig::default());
+    let mut rng = StdRng::seed_from_u64(1337);
+
+    // 10M params BF16 (20MB)
+    let (bf16_prev, bf16_curr) = generate_dense_adamw_bf16(&mut rng, 10_000_000);
+    // 10M params FP16 (20MB)
+    let (fp16_prev, fp16_curr) = generate_dense_adamw_fp16(&mut rng, 10_000_000);
+    // 5M params FP32 (20MB)
+    let (fp32_prev, fp32_curr) = generate_dense_adamw_fp32(&mut rng, 5_000_000);
+
+    // Report exact lossless compression ratios before timing
+    for (label, dtype, prev, curr) in [
+        ("bf16_20MB", DType::BFloat16, &bf16_prev, &bf16_curr),
+        ("fp16_20MB", DType::Float16, &fp16_prev, &fp16_curr),
+        ("fp32_20MB", DType::Float32, &fp32_prev, &fp32_curr),
+    ] {
+        let xor_c = compressor
+            .compress_with_delta(curr, dtype, Some(prev))
+            .unwrap();
+        let oz_c = compress_structured_delta(
+            curr,
+            Some(prev),
+            dtype,
+            DeltaEncoding::FloatOrderedZigZag,
+            3,
+            false,
+        )
+        .unwrap();
+        let oz_bypass_c = compress_structured_delta(
+            curr,
+            Some(prev),
+            dtype,
+            DeltaEncoding::FloatOrderedZigZag,
+            3,
+            true,
+        )
+        .unwrap();
+
+        // Verify byte-for-byte lossless roundtrips
+        assert_eq!(
+            decompress_structured_delta(&oz_c, dtype, curr.len(), Some(prev)).unwrap(),
+            *curr
+        );
+        assert_eq!(
+            decompress_structured_delta(&oz_bypass_c, dtype, curr.len(), Some(prev)).unwrap(),
+            *curr
+        );
+
+        let orig = curr.len() as f64;
+        eprintln!(
+            "[dense_adamw {label}] XOR={:.2}x ({} B) | OrderedZigZag={:.2}x ({} B) | OrderedZigZag+Bypass={:.2}x ({} B)",
+            orig / xor_c.len() as f64,
+            xor_c.len(),
+            orig / oz_c.len() as f64,
+            oz_c.len(),
+            orig / oz_bypass_c.len() as f64,
+            oz_bypass_c.len()
+        );
+    }
+
+    // Standalone ZipNN exponent-aligned comparison on 20MB BF16 & FP32
+    for (label, dtype, data) in [
+        ("bf16_20MB", DType::BFloat16, &bf16_curr),
+        ("fp32_20MB", DType::Float32, &fp32_curr),
+    ] {
+        let std_c = compressor.compress(data, dtype).unwrap();
+        let zipnn_c = compressor
+            .compress_exponent_aligned(data, dtype, true)
+            .unwrap();
+        assert_eq!(
+            compressor.decompress(&zipnn_c, dtype, data.len()).unwrap(),
+            *data
+        );
+        let orig = data.len() as f64;
+        eprintln!(
+            "[standalone {label}] Legacy={:.2}x ({} B) | ExpAligned+Bypass={:.2}x ({} B)",
+            orig / std_c.len() as f64,
+            std_c.len(),
+            orig / zipnn_c.len() as f64,
+            zipnn_c.len()
+        );
+    }
+
+    // Throughput benchmarks
+    group.throughput(Throughput::Bytes(bf16_curr.len() as u64));
+    group.bench_function("bf16_xor_legacy", |b| {
+        b.iter(|| {
+            compressor
+                .compress_with_delta(&bf16_curr, DType::BFloat16, Some(&bf16_prev))
+                .unwrap()
+        });
+    });
+    group.bench_function("bf16_ordered_zigzag_bypass", |b| {
+        b.iter(|| {
+            compress_structured_delta(
+                &bf16_curr,
+                Some(&bf16_prev),
+                DType::BFloat16,
+                DeltaEncoding::FloatOrderedZigZag,
+                3,
+                true,
+            )
+            .unwrap()
+        });
+    });
+    let bf16_oz_frame = compress_structured_delta(
+        &bf16_curr,
+        Some(&bf16_prev),
+        DType::BFloat16,
+        DeltaEncoding::FloatOrderedZigZag,
+        3,
+        true,
+    )
+    .unwrap();
+    group.bench_function("bf16_ordered_zigzag_decompress", |b| {
+        b.iter(|| {
+            decompress_structured_delta(
+                &bf16_oz_frame,
+                DType::BFloat16,
+                bf16_curr.len(),
+                Some(&bf16_prev),
+            )
+            .unwrap()
+        });
+    });
+
+    group.throughput(Throughput::Bytes(fp32_curr.len() as u64));
+    group.bench_function("fp32_xor_legacy", |b| {
+        b.iter(|| {
+            compressor
+                .compress_with_delta(&fp32_curr, DType::Float32, Some(&fp32_prev))
+                .unwrap()
+        });
+    });
+    group.bench_function("fp32_ordered_zigzag_bypass", |b| {
+        b.iter(|| {
+            compress_structured_delta(
+                &fp32_curr,
+                Some(&fp32_prev),
+                DType::Float32,
+                DeltaEncoding::FloatOrderedZigZag,
+                3,
+                true,
+            )
+            .unwrap()
+        });
+    });
+
+    group.throughput(Throughput::Bytes(bf16_curr.len() as u64));
+    group.bench_function("bf16_standalone_legacy", |b| {
+        b.iter(|| compressor.compress(&bf16_curr, DType::BFloat16).unwrap());
+    });
+    group.bench_function("bf16_standalone_exp_aligned_bypass", |b| {
+        b.iter(|| {
+            compressor
+                .compress_exponent_aligned(&bf16_curr, DType::BFloat16, true)
+                .unwrap()
+        });
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_standalone_compress,
@@ -185,5 +411,6 @@ criterion_group!(
     bench_xor_encode,
     bench_decompress,
     bench_xor_chunk_sizes,
+    bench_dense_adamw_deltas,
 );
 criterion_main!(benches);

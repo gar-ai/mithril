@@ -25,6 +25,7 @@
 //! let (compressed, stats) = compressor.compress_checkpoint("step_100", &data).unwrap();
 //! ```
 
+use mithril_core::error::MithrilError;
 use mithril_core::hashing::hash_with_seed;
 use rayon::prelude::*;
 
@@ -34,8 +35,164 @@ fn hash_bytes(data: &[u8]) -> u64 {
     hash_with_seed(data, 0)
 }
 
-/// Threshold for using parallel XOR (1 MB).
+/// Threshold for using parallel XOR / structured delta transforms (1 MB).
 const PARALLEL_THRESHOLD: usize = 1024 * 1024;
+
+/// Magic header for structured per-plane framed delta/standalone streams (`MDF1`).
+pub const STRUCTURED_FRAME_MAGIC: &[u8; 4] = b"MDF1";
+
+/// Structured frame header version.
+const STRUCTURED_FRAME_VERSION: u8 = 1;
+
+/// Frame mode tag: raw bytewise XOR planes.
+const FRAME_MODE_XOR: u8 = 0;
+
+/// Frame mode tag: order-preserving IEEE-754 integer diff + ZigZag planes (ULPack-style).
+const FRAME_MODE_ORDERED_ZIGZAG: u8 = 1;
+
+/// Frame mode tag: standalone ZipNN-style exponent-aligned bit-rotated planes.
+const FRAME_MODE_STANDALONE_ALIGNED: u8 = 2;
+
+/// Default Shannon entropy threshold (bits/byte, max 8.0) above which a byte plane
+/// bypasses zstd compression and is stored raw.
+pub const DEFAULT_ENTROPY_BYPASS_THRESHOLD: f64 = 7.75;
+
+/// Delta encoding strategy between consecutive checkpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeltaEncoding {
+    /// Raw bytewise XOR (optimal for sparse bit-exact checkpoints where ~99%+ bytes are identical).
+    #[default]
+    Xor,
+    /// Order-preserving IEEE-754 integer mapping + wrapping ULP difference + ZigZag encoding
+    /// (ULPack-style, arXiv:2610.14184). Optimal for dense floating-point training updates
+    /// (AdamW/SGD) where weights nudge across power-of-2 boundaries or zero.
+    FloatOrderedZigZag,
+}
+
+/// Check whether `data` starts with the structured `MDF1` frame magic header.
+#[inline]
+#[must_use]
+pub fn is_structured_frame(data: &[u8]) -> bool {
+    data.len() >= 12 && &data[0..4] == STRUCTURED_FRAME_MAGIC
+}
+
+// =============================================================================
+// Order-preserving IEEE-754 integer bijections & ZigZag coding
+// =============================================================================
+
+/// Map IEEE-754 16-bit float bit pattern (BF16/FP16) to a total-order-preserving `u16`.
+///
+/// Positive floats (including `+0.0`) map monotonically to `0x8000..=0xFFFF`;
+/// negative floats (including `-0.0`) map monotonically to `0x0000..=0x7FFF`.
+/// Exact bijection over all `2^16` bit patterns (including subnormals, infinities, and NaN payloads).
+#[inline(always)]
+pub fn float_to_ordered_u16(bits: u16) -> u16 {
+    let mask = (((bits as i16) >> 15) as u16) | 0x8000;
+    bits ^ mask
+}
+
+/// Inverse of [`float_to_ordered_u16`].
+#[inline(always)]
+pub fn ordered_to_float_u16(ord: u16) -> u16 {
+    let mask = (!(((ord as i16) >> 15) as u16)) | 0x8000;
+    ord ^ mask
+}
+
+/// Map IEEE-754 32-bit float bit pattern (FP32) to a total-order-preserving `u32`.
+///
+/// Exact bijection over all `2^32` bit patterns.
+#[inline(always)]
+pub fn float_to_ordered_u32(bits: u32) -> u32 {
+    let mask = (((bits as i32) >> 31) as u32) | 0x8000_0000;
+    bits ^ mask
+}
+
+/// Inverse of [`float_to_ordered_u32`].
+#[inline(always)]
+pub fn ordered_to_float_u32(ord: u32) -> u32 {
+    let mask = (!(((ord as i32) >> 31) as u32)) | 0x8000_0000;
+    ord ^ mask
+}
+
+/// Map IEEE-754 64-bit float bit pattern (FP64) to a total-order-preserving `u64`.
+#[inline(always)]
+pub fn float_to_ordered_u64(bits: u64) -> u64 {
+    let mask = (((bits as i64) >> 63) as u64) | 0x8000_0000_0000_0000;
+    bits ^ mask
+}
+
+/// Inverse of [`float_to_ordered_u64`].
+#[inline(always)]
+pub fn ordered_to_float_u64(ord: u64) -> u64 {
+    let mask = (!(((ord as i64) >> 63) as u64)) | 0x8000_0000_0000_0000;
+    ord ^ mask
+}
+
+/// ZigZag-encode a signed 16-bit delta (`0 -> 0, -1 -> 1, +1 -> 2, -2 -> 3, ...`).
+#[inline(always)]
+pub fn zigzag_encode_i16(d: i16) -> u16 {
+    ((d << 1) ^ (d >> 15)) as u16
+}
+
+/// Inverse of [`zigzag_encode_i16`].
+#[inline(always)]
+pub fn zigzag_decode_u16(z: u16) -> i16 {
+    ((z >> 1) as i16) ^ (-((z & 1) as i16))
+}
+
+/// ZigZag-encode a signed 32-bit delta.
+#[inline(always)]
+pub fn zigzag_encode_i32(d: i32) -> u32 {
+    ((d << 1) ^ (d >> 31)) as u32
+}
+
+/// Inverse of [`zigzag_encode_i32`].
+#[inline(always)]
+pub fn zigzag_decode_u32(z: u32) -> i32 {
+    ((z >> 1) as i32) ^ (-((z & 1) as i32))
+}
+
+/// ZigZag-encode a signed 64-bit delta.
+#[inline(always)]
+pub fn zigzag_encode_i64(d: i64) -> u64 {
+    ((d << 1) ^ (d >> 63)) as u64
+}
+
+/// Inverse of [`zigzag_encode_i64`].
+#[inline(always)]
+pub fn zigzag_decode_u64(z: u64) -> i64 {
+    ((z >> 1) as i64) ^ (-((z & 1) as i64))
+}
+
+/// Estimate the Shannon entropy (in bits per byte, `0.0..=8.0`) of a byte plane
+/// via fast stride sampling (at most 4,096 samples, taking < 5 microseconds).
+#[must_use]
+pub fn estimate_plane_entropy(plane: &[u8]) -> f64 {
+    const MAX_SAMPLES: usize = 4096;
+    if plane.is_empty() {
+        return 0.0;
+    }
+
+    let mut counts = [0u32; 256];
+    let stride = (plane.len() / MAX_SAMPLES).max(1);
+    let mut total = 0u32;
+    let mut idx = 0usize;
+    while idx < plane.len() {
+        counts[plane[idx] as usize] += 1;
+        total += 1;
+        idx += stride;
+    }
+
+    let inv_total = 1.0 / (total as f64);
+    let mut entropy = 0.0f64;
+    for &c in &counts {
+        if c > 0 {
+            let p = (c as f64) * inv_total;
+            entropy -= p * p.log2();
+        }
+    }
+    entropy
+}
 
 /// Delta encoder using XOR encoding.
 ///
@@ -184,6 +341,1185 @@ impl DeltaEncoder {
 
         zeros as f64 / delta.len() as f64
     }
+
+    /// Encode a dtype-aware delta using the requested [`DeltaEncoding`].
+    ///
+    /// For [`DeltaEncoding::FloatOrderedZigZag`] on `BFloat16`, `Float16`, `Float32`, or `Float64`,
+    /// computes `zigzag(float_to_ordered(curr) - float_to_ordered(prev))` per element.
+    /// Falls back to XOR for non-floating-point dtypes or unaligned buffers.
+    pub fn encode_typed(
+        current: &[u8],
+        previous: Option<&[u8]>,
+        dtype: DType,
+        encoding: DeltaEncoding,
+    ) -> Vec<u8> {
+        let Some(prev) = previous else {
+            return current.to_vec();
+        };
+        assert_eq!(
+            current.len(),
+            prev.len(),
+            "Checkpoint sizes must match for delta encoding: current={}, previous={}",
+            current.len(),
+            prev.len()
+        );
+
+        if encoding == DeltaEncoding::Xor {
+            return Self::encode(current, Some(prev));
+        }
+
+        match dtype {
+            DType::BFloat16 | DType::Float16 if current.len() % 2 == 0 => {
+                encode_ordered_zigzag_u16(current, prev)
+            }
+            DType::Float32 if current.len() % 4 == 0 => encode_ordered_zigzag_u32(current, prev),
+            DType::Float64 if current.len() % 8 == 0 => encode_ordered_zigzag_u64(current, prev),
+            _ => Self::encode(current, Some(prev)),
+        }
+    }
+
+    /// Decode a dtype-aware delta produced by [`encode_typed`](Self::encode_typed).
+    pub fn decode_typed(
+        delta: &[u8],
+        previous: &[u8],
+        dtype: DType,
+        encoding: DeltaEncoding,
+    ) -> Vec<u8> {
+        assert_eq!(
+            delta.len(),
+            previous.len(),
+            "Delta and previous sizes must match: delta={}, previous={}",
+            delta.len(),
+            previous.len()
+        );
+
+        if encoding == DeltaEncoding::Xor {
+            return Self::decode(delta, previous);
+        }
+
+        match dtype {
+            DType::BFloat16 | DType::Float16 if delta.len() % 2 == 0 => {
+                decode_ordered_zigzag_u16(delta, previous)
+            }
+            DType::Float32 if delta.len() % 4 == 0 => decode_ordered_zigzag_u32(delta, previous),
+            DType::Float64 if delta.len() % 8 == 0 => decode_ordered_zigzag_u64(delta, previous),
+            _ => Self::decode(delta, previous),
+        }
+    }
+}
+
+fn encode_ordered_zigzag_u16(current: &[u8], previous: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; current.len()];
+    let encode_chunk = |out_c: &mut [u8], cur_c: &[u8], prev_c: &[u8]| {
+        for ((o, c), p) in out_c
+            .chunks_exact_mut(2)
+            .zip(cur_c.chunks_exact(2))
+            .zip(prev_c.chunks_exact(2))
+        {
+            let oc = float_to_ordered_u16(u16::from_le_bytes([c[0], c[1]]));
+            let op = float_to_ordered_u16(u16::from_le_bytes([p[0], p[1]]));
+            let zz = zigzag_encode_i16(oc.wrapping_sub(op) as i16);
+            let bytes = zz.to_le_bytes();
+            o[0] = bytes[0];
+            o[1] = bytes[1];
+        }
+    };
+
+    if current.len() >= PARALLEL_THRESHOLD {
+        const CHUNK: usize = 64 * 1024;
+        out.par_chunks_mut(CHUNK)
+            .enumerate()
+            .for_each(|(idx, out_c)| {
+                let off = idx * CHUNK;
+                encode_chunk(
+                    out_c,
+                    &current[off..off + out_c.len()],
+                    &previous[off..off + out_c.len()],
+                );
+            });
+    } else {
+        encode_chunk(&mut out, current, previous);
+    }
+    out
+}
+
+fn decode_ordered_zigzag_u16(delta: &[u8], previous: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; delta.len()];
+    let decode_chunk = |out_c: &mut [u8], del_c: &[u8], prev_c: &[u8]| {
+        for ((o, d), p) in out_c
+            .chunks_exact_mut(2)
+            .zip(del_c.chunks_exact(2))
+            .zip(prev_c.chunks_exact(2))
+        {
+            let zz = u16::from_le_bytes([d[0], d[1]]);
+            let diff = zigzag_decode_u16(zz) as u16;
+            let op = float_to_ordered_u16(u16::from_le_bytes([p[0], p[1]]));
+            let restored = ordered_to_float_u16(op.wrapping_add(diff));
+            let bytes = restored.to_le_bytes();
+            o[0] = bytes[0];
+            o[1] = bytes[1];
+        }
+    };
+
+    if delta.len() >= PARALLEL_THRESHOLD {
+        const CHUNK: usize = 64 * 1024;
+        out.par_chunks_mut(CHUNK)
+            .enumerate()
+            .for_each(|(idx, out_c)| {
+                let off = idx * CHUNK;
+                decode_chunk(
+                    out_c,
+                    &delta[off..off + out_c.len()],
+                    &previous[off..off + out_c.len()],
+                );
+            });
+    } else {
+        decode_chunk(&mut out, delta, previous);
+    }
+    out
+}
+
+fn encode_ordered_zigzag_u32(current: &[u8], previous: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; current.len()];
+    let encode_chunk = |out_c: &mut [u8], cur_c: &[u8], prev_c: &[u8]| {
+        for ((o, c), p) in out_c
+            .chunks_exact_mut(4)
+            .zip(cur_c.chunks_exact(4))
+            .zip(prev_c.chunks_exact(4))
+        {
+            let oc = float_to_ordered_u32(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            let op = float_to_ordered_u32(u32::from_le_bytes([p[0], p[1], p[2], p[3]]));
+            let zz = zigzag_encode_i32(oc.wrapping_sub(op) as i32);
+            o.copy_from_slice(&zz.to_le_bytes());
+        }
+    };
+
+    if current.len() >= PARALLEL_THRESHOLD {
+        const CHUNK: usize = 64 * 1024;
+        out.par_chunks_mut(CHUNK)
+            .enumerate()
+            .for_each(|(idx, out_c)| {
+                let off = idx * CHUNK;
+                encode_chunk(
+                    out_c,
+                    &current[off..off + out_c.len()],
+                    &previous[off..off + out_c.len()],
+                );
+            });
+    } else {
+        encode_chunk(&mut out, current, previous);
+    }
+    out
+}
+
+fn decode_ordered_zigzag_u32(delta: &[u8], previous: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; delta.len()];
+    let decode_chunk = |out_c: &mut [u8], del_c: &[u8], prev_c: &[u8]| {
+        for ((o, d), p) in out_c
+            .chunks_exact_mut(4)
+            .zip(del_c.chunks_exact(4))
+            .zip(prev_c.chunks_exact(4))
+        {
+            let zz = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
+            let diff = zigzag_decode_u32(zz) as u32;
+            let op = float_to_ordered_u32(u32::from_le_bytes([p[0], p[1], p[2], p[3]]));
+            let restored = ordered_to_float_u32(op.wrapping_add(diff));
+            o.copy_from_slice(&restored.to_le_bytes());
+        }
+    };
+
+    if delta.len() >= PARALLEL_THRESHOLD {
+        const CHUNK: usize = 64 * 1024;
+        out.par_chunks_mut(CHUNK)
+            .enumerate()
+            .for_each(|(idx, out_c)| {
+                let off = idx * CHUNK;
+                decode_chunk(
+                    out_c,
+                    &delta[off..off + out_c.len()],
+                    &previous[off..off + out_c.len()],
+                );
+            });
+    } else {
+        decode_chunk(&mut out, delta, previous);
+    }
+    out
+}
+
+fn encode_ordered_zigzag_u64(current: &[u8], previous: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; current.len()];
+    let encode_chunk = |out_c: &mut [u8], cur_c: &[u8], prev_c: &[u8]| {
+        for ((o, c), p) in out_c
+            .chunks_exact_mut(8)
+            .zip(cur_c.chunks_exact(8))
+            .zip(prev_c.chunks_exact(8))
+        {
+            let oc = float_to_ordered_u64(u64::from_le_bytes(c.try_into().unwrap()));
+            let op = float_to_ordered_u64(u64::from_le_bytes(p.try_into().unwrap()));
+            let zz = zigzag_encode_i64(oc.wrapping_sub(op) as i64);
+            o.copy_from_slice(&zz.to_le_bytes());
+        }
+    };
+
+    if current.len() >= PARALLEL_THRESHOLD {
+        const CHUNK: usize = 64 * 1024;
+        out.par_chunks_mut(CHUNK)
+            .enumerate()
+            .for_each(|(idx, out_c)| {
+                let off = idx * CHUNK;
+                encode_chunk(
+                    out_c,
+                    &current[off..off + out_c.len()],
+                    &previous[off..off + out_c.len()],
+                );
+            });
+    } else {
+        encode_chunk(&mut out, current, previous);
+    }
+    out
+}
+
+fn decode_ordered_zigzag_u64(delta: &[u8], previous: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; delta.len()];
+    let decode_chunk = |out_c: &mut [u8], del_c: &[u8], prev_c: &[u8]| {
+        for ((o, d), p) in out_c
+            .chunks_exact_mut(8)
+            .zip(del_c.chunks_exact(8))
+            .zip(prev_c.chunks_exact(8))
+        {
+            let zz = u64::from_le_bytes(d.try_into().unwrap());
+            let diff = zigzag_decode_u64(zz) as u64;
+            let op = float_to_ordered_u64(u64::from_le_bytes(p.try_into().unwrap()));
+            let restored = ordered_to_float_u64(op.wrapping_add(diff));
+            o.copy_from_slice(&restored.to_le_bytes());
+        }
+    };
+
+    if delta.len() >= PARALLEL_THRESHOLD {
+        const CHUNK: usize = 64 * 1024;
+        out.par_chunks_mut(CHUNK)
+            .enumerate()
+            .for_each(|(idx, out_c)| {
+                let off = idx * CHUNK;
+                decode_chunk(
+                    out_c,
+                    &delta[off..off + out_c.len()],
+                    &previous[off..off + out_c.len()],
+                );
+            });
+    } else {
+        decode_chunk(&mut out, delta, previous);
+    }
+    out
+}
+
+// =============================================================================
+// Fused Single-Pass Delta + Byte-Plane Split + Parallel Per-Plane Entropy Bypass
+// =============================================================================
+
+/// Stripe size for parallel per-plane zstd compression/decompression (1 MB).
+const PLANE_STRIPE_SIZE: usize = 1024 * 1024;
+
+/// Encoded representation of a single byte plane inside an `MDF1` frame.
+enum EncodedPlane {
+    /// Stored uncompressed (bypassed due to high entropy or non-shrinking zstd output).
+    Raw(Vec<u8>),
+    /// Compressed as one or more independent `PLANE_STRIPE_SIZE` zstd blocks.
+    StripedZstd(Vec<Vec<u8>>),
+}
+
+/// Compress tensor bytes into a self-describing `MDF1` per-plane frame using fused
+/// single-pass delta/exponent-alignment + byte-plane splitting + parallel striped per-plane
+/// zstd with optional Shannon-entropy mantissa bypass.
+///
+/// - When `previous` is `Some`: computes either `FloatOrderedZigZag` or `Xor` delta and
+///   separates byte planes in a single parallel pass.
+/// - When `previous` is `None`: applies ZipNN-style exponent-aligned bit rotation
+///   (`rotate_left(1)`) for `BFloat16`/`Float16`/`Float32` and splits into byte planes.
+/// - When `entropy_bypass` is `true`, planes whose sampled Shannon entropy exceeds
+///   [`DEFAULT_ENTROPY_BYPASS_THRESHOLD`] skip zstd and are stored raw (zero expansion).
+/// - Large planes (`> 1 MB`) are compressed in parallel 1 MB stripes via rayon.
+pub fn compress_structured_delta(
+    current: &[u8],
+    previous: Option<&[u8]>,
+    dtype: DType,
+    encoding: DeltaEncoding,
+    zstd_level: i32,
+    entropy_bypass: bool,
+) -> Result<Vec<u8>> {
+    if let Some(prev) = previous {
+        assert_eq!(
+            current.len(),
+            prev.len(),
+            "Checkpoint sizes must match for delta encoding: current={}, previous={}",
+            current.len(),
+            prev.len()
+        );
+    }
+
+    if current.is_empty() {
+        let mut out = Vec::with_capacity(12);
+        out.extend_from_slice(STRUCTURED_FRAME_MAGIC);
+        out.push(STRUCTURED_FRAME_VERSION);
+        out.push(FRAME_MODE_XOR);
+        out.push(0); // 0 planes
+        out.push(0); // mask
+        out.extend_from_slice(&(PLANE_STRIPE_SIZE as u32).to_le_bytes());
+        return Ok(out);
+    }
+
+    let (mode_tag, planes): (u8, Vec<Vec<u8>>) = match previous {
+        None => {
+            // Standalone ZipNN-style exponent-aligned plane split
+            match dtype {
+                DType::BFloat16 | DType::Float16 if current.len() % 2 == 0 => (
+                    FRAME_MODE_STANDALONE_ALIGNED,
+                    split_standalone_aligned_u16(current),
+                ),
+                DType::Float32 if current.len() % 4 == 0 => (
+                    FRAME_MODE_STANDALONE_ALIGNED,
+                    split_standalone_aligned_u32(current),
+                ),
+                _ => (FRAME_MODE_STANDALONE_ALIGNED, vec![current.to_vec()]),
+            }
+        }
+        Some(prev) => match (encoding, dtype) {
+            (DeltaEncoding::FloatOrderedZigZag, DType::BFloat16 | DType::Float16)
+                if current.len() % 2 == 0 =>
+            {
+                (
+                    FRAME_MODE_ORDERED_ZIGZAG,
+                    fused_ordered_zigzag_planes_u16(current, prev),
+                )
+            }
+            (DeltaEncoding::FloatOrderedZigZag, DType::Float32) if current.len() % 4 == 0 => (
+                FRAME_MODE_ORDERED_ZIGZAG,
+                fused_ordered_zigzag_planes_u32(current, prev),
+            ),
+            (DeltaEncoding::FloatOrderedZigZag, DType::Float64) if current.len() % 8 == 0 => (
+                FRAME_MODE_ORDERED_ZIGZAG,
+                fused_ordered_zigzag_planes_u64(current, prev),
+            ),
+            (_, DType::BFloat16 | DType::Float16) if current.len() % 2 == 0 => {
+                (FRAME_MODE_XOR, fused_xor_planes_u16(current, prev))
+            }
+            (_, DType::Float32) if current.len() % 4 == 0 => {
+                (FRAME_MODE_XOR, fused_xor_planes_u32(current, prev))
+            }
+            _ => (FRAME_MODE_XOR, vec![DeltaEncoder::encode(current, Some(prev))]),
+        },
+    };
+
+    let num_planes = planes.len();
+    debug_assert!(num_planes <= 8);
+
+    // Compress each plane independently in parallel (and in parallel 1 MB stripes for large planes).
+    let encoded_planes: Result<Vec<EncodedPlane>> = planes
+        .into_par_iter()
+        .map(|plane| {
+            let should_bypass = entropy_bypass
+                && plane.len() >= 1024
+                && estimate_plane_entropy(&plane) > DEFAULT_ENTROPY_BYPASS_THRESHOLD;
+
+            if should_bypass {
+                return Ok(EncodedPlane::Raw(plane));
+            }
+
+            let stripes: Result<Vec<Vec<u8>>> = plane
+                .par_chunks(PLANE_STRIPE_SIZE)
+                .map(|stripe| {
+                    zstd::bulk::compress(stripe, zstd_level)
+                        .map_err(|e| MithrilError::Compression(e.to_string()))
+                })
+                .collect();
+            let stripes = stripes?;
+
+            let compressed_bytes: usize =
+                4 + stripes.len() * 4 + stripes.iter().map(Vec::len).sum::<usize>();
+            // Never expand a plane: store raw if striped zstd did not shrink it.
+            if compressed_bytes >= plane.len() {
+                Ok(EncodedPlane::Raw(plane))
+            } else {
+                Ok(EncodedPlane::StripedZstd(stripes))
+            }
+        })
+        .collect();
+
+    let encoded_planes = encoded_planes?;
+
+    let mut compressed_mask = 0u8;
+    let mut total_size = 12usize;
+    for (i, ep) in encoded_planes.iter().enumerate() {
+        match ep {
+            EncodedPlane::Raw(raw) => total_size += 4 + raw.len(),
+            EncodedPlane::StripedZstd(stripes) => {
+                compressed_mask |= 1u8 << i;
+                total_size += 4 + stripes.len() * 4 + stripes.iter().map(Vec::len).sum::<usize>();
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(total_size);
+    out.extend_from_slice(STRUCTURED_FRAME_MAGIC);
+    out.push(STRUCTURED_FRAME_VERSION);
+    out.push(mode_tag);
+    out.push(num_planes as u8);
+    out.push(compressed_mask);
+    out.extend_from_slice(&(PLANE_STRIPE_SIZE as u32).to_le_bytes());
+
+    for ep in &encoded_planes {
+        match ep {
+            EncodedPlane::Raw(raw) => {
+                let len_u32 = u32::try_from(raw.len()).map_err(|_| {
+                    MithrilError::Compression("Raw plane payload exceeds u32::MAX".into())
+                })?;
+                out.extend_from_slice(&len_u32.to_le_bytes());
+                out.extend_from_slice(raw);
+            }
+            EncodedPlane::StripedZstd(stripes) => {
+                let count_u32 = u32::try_from(stripes.len()).map_err(|_| {
+                    MithrilError::Compression("Stripe count exceeds u32::MAX".into())
+                })?;
+                out.extend_from_slice(&count_u32.to_le_bytes());
+                for s in stripes {
+                    let len_u32 = u32::try_from(s.len()).map_err(|_| {
+                        MithrilError::Compression("Stripe payload exceeds u32::MAX".into())
+                    })?;
+                    out.extend_from_slice(&len_u32.to_le_bytes());
+                }
+                for s in stripes {
+                    out.extend_from_slice(s);
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Parsed view of a single plane inside an `MDF1` frame prior to decompression.
+enum ParsedPlane<'a> {
+    Raw(&'a [u8]),
+    StripedZstd(Vec<&'a [u8]>),
+}
+
+/// Decompress an `MDF1` structured frame back to exact original bytes (100% lossless).
+pub fn decompress_structured_delta(
+    framed: &[u8],
+    dtype: DType,
+    original_size: usize,
+    previous: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    if framed.len() < 12 || &framed[0..4] != STRUCTURED_FRAME_MAGIC {
+        return Err(MithrilError::Decompression(
+            "Invalid MDF1 structured frame magic".into(),
+        ));
+    }
+    if framed[4] != STRUCTURED_FRAME_VERSION {
+        return Err(MithrilError::Decompression(format!(
+            "Unsupported MDF1 frame version: {}",
+            framed[4]
+        )));
+    }
+
+    let mode_tag = framed[5];
+    let num_planes = framed[6] as usize;
+    let compressed_mask = framed[7];
+    let stripe_size =
+        u32::from_le_bytes([framed[8], framed[9], framed[10], framed[11]]) as usize;
+
+    if original_size == 0 && num_planes == 0 {
+        return Ok(Vec::new());
+    }
+    if num_planes == 0 || num_planes > 8 || original_size % num_planes != 0 || stripe_size == 0 {
+        return Err(MithrilError::Decompression(format!(
+            "Invalid MDF1 header: planes={num_planes}, original_size={original_size}, stripe_size={stripe_size}"
+        )));
+    }
+
+    let plane_size = original_size / num_planes;
+    let mut parsed_planes: Vec<ParsedPlane<'_>> = Vec::with_capacity(num_planes);
+    let mut cursor = 12usize;
+
+    for i in 0..num_planes {
+        let is_compressed = (compressed_mask & (1u8 << i)) != 0;
+        if !is_compressed {
+            if cursor + 4 > framed.len() {
+                return Err(MithrilError::Decompression("Truncated MDF1 raw plane length".into()));
+            }
+            let len = u32::from_le_bytes([
+                framed[cursor],
+                framed[cursor + 1],
+                framed[cursor + 2],
+                framed[cursor + 3],
+            ]) as usize;
+            cursor += 4;
+            let end = cursor
+                .checked_add(len)
+                .ok_or_else(|| MithrilError::Decompression("MDF1 raw plane offset overflow".into()))?;
+            if end > framed.len() || len != plane_size {
+                return Err(MithrilError::Decompression("Invalid MDF1 raw plane payload".into()));
+            }
+            parsed_planes.push(ParsedPlane::Raw(&framed[cursor..end]));
+            cursor = end;
+        } else {
+            if cursor + 4 > framed.len() {
+                return Err(MithrilError::Decompression("Truncated MDF1 stripe count".into()));
+            }
+            let num_stripes = u32::from_le_bytes([
+                framed[cursor],
+                framed[cursor + 1],
+                framed[cursor + 2],
+                framed[cursor + 3],
+            ]) as usize;
+            cursor += 4;
+            let expected_stripes = plane_size.div_ceil(stripe_size);
+            if num_stripes != expected_stripes {
+                return Err(MithrilError::Decompression(format!(
+                    "MDF1 stripe count {num_stripes} != expected {expected_stripes}"
+                )));
+            }
+            let table_bytes = num_stripes
+                .checked_mul(4)
+                .ok_or_else(|| MithrilError::Decompression("MDF1 stripe table overflow".into()))?;
+            if cursor + table_bytes > framed.len() {
+                return Err(MithrilError::Decompression("Truncated MDF1 stripe table".into()));
+            }
+            let mut stripe_lens = Vec::with_capacity(num_stripes);
+            for s in 0..num_stripes {
+                let off = cursor + s * 4;
+                let slen = u32::from_le_bytes([
+                    framed[off],
+                    framed[off + 1],
+                    framed[off + 2],
+                    framed[off + 3],
+                ]) as usize;
+                stripe_lens.push(slen);
+            }
+            cursor += table_bytes;
+            let mut slices = Vec::with_capacity(num_stripes);
+            for slen in stripe_lens {
+                let end = cursor.checked_add(slen).ok_or_else(|| {
+                    MithrilError::Decompression("MDF1 stripe payload overflow".into())
+                })?;
+                if end > framed.len() {
+                    return Err(MithrilError::Decompression("Truncated MDF1 stripe payload".into()));
+                }
+                slices.push(&framed[cursor..end]);
+                cursor = end;
+            }
+            parsed_planes.push(ParsedPlane::StripedZstd(slices));
+        }
+    }
+
+    // Decompress zstd planes and their stripes in parallel; raw planes are borrowed zero-copy!
+    let raw_planes: Result<Vec<std::borrow::Cow<'_, [u8]>>> = parsed_planes
+        .into_par_iter()
+        .map(|pp| match pp {
+            ParsedPlane::Raw(slice) => Ok(std::borrow::Cow::Borrowed(slice)),
+            ParsedPlane::StripedZstd(stripes) => {
+                let mut decoded = vec![0u8; plane_size];
+                decoded
+                    .par_chunks_mut(stripe_size)
+                    .zip(stripes.par_iter())
+                    .try_for_each(|(dst, src)| {
+                        let written = zstd::bulk::decompress_to_buffer(src, dst)
+                            .map_err(|e| MithrilError::Decompression(e.to_string()))?;
+                        if written != dst.len() {
+                            return Err(MithrilError::Decompression(format!(
+                                "Decoded stripe size {written} != expected {}",
+                                dst.len()
+                            )));
+                        }
+                        Ok(())
+                    })?;
+                Ok(std::borrow::Cow::Owned(decoded))
+            }
+        })
+        .collect();
+
+    let raw_planes = raw_planes?;
+    let p_refs: Vec<&[u8]> = raw_planes.iter().map(|c| c.as_ref()).collect();
+
+    match mode_tag {
+        FRAME_MODE_STANDALONE_ALIGNED => match (dtype, num_planes) {
+            (DType::BFloat16 | DType::Float16, 2) => {
+                Ok(merge_standalone_aligned_u16(p_refs[0], p_refs[1]))
+            }
+            (DType::Float32, 4) => {
+                Ok(merge_standalone_aligned_u32(p_refs[0], p_refs[1], p_refs[2], p_refs[3]))
+            }
+            (_, 1) => Ok(p_refs[0].to_vec()),
+            _ => Err(MithrilError::Decompression(
+                "Mismatched dtype/planes for MDF1 standalone aligned frame".into(),
+            )),
+        },
+        FRAME_MODE_ORDERED_ZIGZAG => {
+            let prev = previous.ok_or_else(|| {
+                MithrilError::Decompression(
+                    "Reference checkpoint required to decode MDF1 ordered-zigzag delta".into(),
+                )
+            })?;
+            if prev.len() != original_size {
+                return Err(MithrilError::Decompression(
+                    "Previous checkpoint size mismatch".into(),
+                ));
+            }
+            match (dtype, num_planes) {
+                (DType::BFloat16 | DType::Float16, 2) => {
+                    Ok(fused_decode_ordered_zigzag_planes_u16(p_refs[0], p_refs[1], prev))
+                }
+                (DType::Float32, 4) => Ok(fused_decode_ordered_zigzag_planes_u32(
+                    p_refs[0], p_refs[1], p_refs[2], p_refs[3], prev,
+                )),
+                (DType::Float64, 8) => Ok(fused_decode_ordered_zigzag_planes_u64(&p_refs, prev)),
+                _ => Err(MithrilError::Decompression(
+                    "Mismatched dtype/planes for MDF1 ordered-zigzag frame".into(),
+                )),
+            }
+        }
+        FRAME_MODE_XOR => {
+            let prev = previous.ok_or_else(|| {
+                MithrilError::Decompression(
+                    "Reference checkpoint required to decode MDF1 XOR delta".into(),
+                )
+            })?;
+            if prev.len() != original_size {
+                return Err(MithrilError::Decompression(
+                    "Previous checkpoint size mismatch".into(),
+                ));
+            }
+            match num_planes {
+                1 => Ok(DeltaEncoder::decode(p_refs[0], prev)),
+                2 => Ok(fused_decode_xor_planes_u16(p_refs[0], p_refs[1], prev)),
+                4 => Ok(fused_decode_xor_planes_u32(
+                    p_refs[0], p_refs[1], p_refs[2], p_refs[3], prev,
+                )),
+                _ => Err(MithrilError::Decompression(
+                    "Unsupported plane count for MDF1 XOR frame".into(),
+                )),
+            }
+        }
+        _ => Err(MithrilError::Decompression(format!(
+            "Unknown MDF1 frame mode: {mode_tag}"
+        ))),
+    }
+}
+
+// --- Fused plane split / merge kernels ---
+
+fn split_standalone_aligned_u16(data: &[u8]) -> Vec<Vec<u8>> {
+    let n = data.len() / 2;
+    let mut p_exp = vec![0u8; n];
+    let mut p_mant = vec![0u8; n];
+    if data.len() >= PARALLEL_THRESHOLD {
+        const CHUNK: usize = 32 * 1024;
+        p_exp
+            .par_chunks_mut(CHUNK)
+            .zip(p_mant.par_chunks_mut(CHUNK))
+            .enumerate()
+            .for_each(|(idx, (pe, pm))| {
+                let off = idx * CHUNK * 2;
+                let src = &data[off..off + pe.len() * 2];
+                for (i, pair) in src.chunks_exact(2).enumerate() {
+                    let b = u16::from_le_bytes([pair[0], pair[1]])
+                        .rotate_left(1)
+                        .to_le_bytes();
+                    pe[i] = b[1];
+                    pm[i] = b[0];
+                }
+            });
+    } else {
+        for (i, pair) in data.chunks_exact(2).enumerate() {
+            let b = u16::from_le_bytes([pair[0], pair[1]])
+                .rotate_left(1)
+                .to_le_bytes();
+            p_exp[i] = b[1];
+            p_mant[i] = b[0];
+        }
+    }
+    vec![p_exp, p_mant]
+}
+
+fn merge_standalone_aligned_u16(p_exp: &[u8], p_mant: &[u8]) -> Vec<u8> {
+    let total = p_exp.len() * 2;
+    let mut out = vec![0u8; total];
+    if total >= PARALLEL_THRESHOLD {
+        const CHUNK: usize = 64 * 1024;
+        out.par_chunks_mut(CHUNK).enumerate().for_each(|(idx, dst)| {
+            let elem_off = idx * (CHUNK / 2);
+            let cnt = dst.len() / 2;
+            let pe = &p_exp[elem_off..elem_off + cnt];
+            let pm = &p_mant[elem_off..elem_off + cnt];
+            for (i, pair) in dst.chunks_exact_mut(2).enumerate() {
+                let b = u16::from_le_bytes([pm[i], pe[i]])
+                    .rotate_right(1)
+                    .to_le_bytes();
+                pair[0] = b[0];
+                pair[1] = b[1];
+            }
+        });
+    } else {
+        for (i, pair) in out.chunks_exact_mut(2).enumerate() {
+            let b = u16::from_le_bytes([p_mant[i], p_exp[i]])
+                .rotate_right(1)
+                .to_le_bytes();
+            pair[0] = b[0];
+            pair[1] = b[1];
+        }
+    }
+    out
+}
+
+fn split_standalone_aligned_u32(data: &[u8]) -> Vec<Vec<u8>> {
+    let n = data.len() / 4;
+    let mut p3 = vec![0u8; n]; // pure exponent
+    let mut p2 = vec![0u8; n];
+    let mut p1 = vec![0u8; n];
+    let mut p0 = vec![0u8; n]; // lowest mantissa + sign
+    if data.len() >= PARALLEL_THRESHOLD {
+        const CHUNK: usize = 16 * 1024;
+        p3.par_chunks_mut(CHUNK)
+            .zip(p2.par_chunks_mut(CHUNK))
+            .zip(p1.par_chunks_mut(CHUNK))
+            .zip(p0.par_chunks_mut(CHUNK))
+            .enumerate()
+            .for_each(|(idx, (((c3, c2), c1), c0))| {
+                let off = idx * CHUNK * 4;
+                let src = &data[off..off + c3.len() * 4];
+                for (i, q) in src.chunks_exact(4).enumerate() {
+                    let b = u32::from_le_bytes([q[0], q[1], q[2], q[3]])
+                        .rotate_left(1)
+                        .to_le_bytes();
+                    c3[i] = b[3];
+                    c2[i] = b[2];
+                    c1[i] = b[1];
+                    c0[i] = b[0];
+                }
+            });
+    } else {
+        for (i, q) in data.chunks_exact(4).enumerate() {
+            let b = u32::from_le_bytes([q[0], q[1], q[2], q[3]])
+                .rotate_left(1)
+                .to_le_bytes();
+            p3[i] = b[3];
+            p2[i] = b[2];
+            p1[i] = b[1];
+            p0[i] = b[0];
+        }
+    }
+    vec![p3, p2, p1, p0]
+}
+
+fn merge_standalone_aligned_u32(p3: &[u8], p2: &[u8], p1: &[u8], p0: &[u8]) -> Vec<u8> {
+    let total = p3.len() * 4;
+    let mut out = vec![0u8; total];
+    if total >= PARALLEL_THRESHOLD {
+        const CHUNK: usize = 64 * 1024;
+        out.par_chunks_mut(CHUNK).enumerate().for_each(|(idx, dst)| {
+            let elem_off = idx * (CHUNK / 4);
+            let cnt = dst.len() / 4;
+            let c3 = &p3[elem_off..elem_off + cnt];
+            let c2 = &p2[elem_off..elem_off + cnt];
+            let c1 = &p1[elem_off..elem_off + cnt];
+            let c0 = &p0[elem_off..elem_off + cnt];
+            for (i, q) in dst.chunks_exact_mut(4).enumerate() {
+                let b = u32::from_le_bytes([c0[i], c1[i], c2[i], c3[i]])
+                    .rotate_right(1)
+                    .to_le_bytes();
+                q.copy_from_slice(&b);
+            }
+        });
+    } else {
+        for (i, q) in out.chunks_exact_mut(4).enumerate() {
+            let b = u32::from_le_bytes([p0[i], p1[i], p2[i], p3[i]])
+                .rotate_right(1)
+                .to_le_bytes();
+            q.copy_from_slice(&b);
+        }
+    }
+    out
+}
+
+fn fused_ordered_zigzag_planes_u16(current: &[u8], previous: &[u8]) -> Vec<Vec<u8>> {
+    let n = current.len() / 2;
+    let mut p_hi = vec![0u8; n]; // MSB of ZigZag ULP delta (near-100% zero!)
+    let mut p_lo = vec![0u8; n]; // LSB of ZigZag ULP delta
+    if current.len() >= PARALLEL_THRESHOLD {
+        const CHUNK: usize = 32 * 1024;
+        p_hi.par_chunks_mut(CHUNK)
+            .zip(p_lo.par_chunks_mut(CHUNK))
+            .enumerate()
+            .for_each(|(idx, (hi, lo))| {
+                let off = idx * CHUNK * 2;
+                let cur_s = &current[off..off + hi.len() * 2];
+                let prev_s = &previous[off..off + hi.len() * 2];
+                for (i, (c, p)) in cur_s
+                    .chunks_exact(2)
+                    .zip(prev_s.chunks_exact(2))
+                    .enumerate()
+                {
+                    let oc = float_to_ordered_u16(u16::from_le_bytes([c[0], c[1]]));
+                    let op = float_to_ordered_u16(u16::from_le_bytes([p[0], p[1]]));
+                    let zz = zigzag_encode_i16(oc.wrapping_sub(op) as i16).to_le_bytes();
+                    hi[i] = zz[1];
+                    lo[i] = zz[0];
+                }
+            });
+    } else {
+        for (i, (c, p)) in current
+            .chunks_exact(2)
+            .zip(previous.chunks_exact(2))
+            .enumerate()
+        {
+            let oc = float_to_ordered_u16(u16::from_le_bytes([c[0], c[1]]));
+            let op = float_to_ordered_u16(u16::from_le_bytes([p[0], p[1]]));
+            let zz = zigzag_encode_i16(oc.wrapping_sub(op) as i16).to_le_bytes();
+            p_hi[i] = zz[1];
+            p_lo[i] = zz[0];
+        }
+    }
+    vec![p_hi, p_lo]
+}
+
+fn fused_decode_ordered_zigzag_planes_u16(p_hi: &[u8], p_lo: &[u8], previous: &[u8]) -> Vec<u8> {
+    let total = previous.len();
+    let mut out = vec![0u8; total];
+    if total >= PARALLEL_THRESHOLD {
+        const CHUNK: usize = 64 * 1024;
+        out.par_chunks_mut(CHUNK).enumerate().for_each(|(idx, dst)| {
+            let byte_off = idx * CHUNK;
+            let elem_off = byte_off / 2;
+            let cnt = dst.len() / 2;
+            let hi = &p_hi[elem_off..elem_off + cnt];
+            let lo = &p_lo[elem_off..elem_off + cnt];
+            let prev_s = &previous[byte_off..byte_off + dst.len()];
+            for (i, (o, p)) in dst
+                .chunks_exact_mut(2)
+                .zip(prev_s.chunks_exact(2))
+                .enumerate()
+            {
+                let zz = u16::from_le_bytes([lo[i], hi[i]]);
+                let diff = zigzag_decode_u16(zz) as u16;
+                let op = float_to_ordered_u16(u16::from_le_bytes([p[0], p[1]]));
+                let restored = ordered_to_float_u16(op.wrapping_add(diff)).to_le_bytes();
+                o[0] = restored[0];
+                o[1] = restored[1];
+            }
+        });
+    } else {
+        for (i, (o, p)) in out
+            .chunks_exact_mut(2)
+            .zip(previous.chunks_exact(2))
+            .enumerate()
+        {
+            let zz = u16::from_le_bytes([p_lo[i], p_hi[i]]);
+            let diff = zigzag_decode_u16(zz) as u16;
+            let op = float_to_ordered_u16(u16::from_le_bytes([p[0], p[1]]));
+            let restored = ordered_to_float_u16(op.wrapping_add(diff)).to_le_bytes();
+            o[0] = restored[0];
+            o[1] = restored[1];
+        }
+    }
+    out
+}
+
+fn fused_ordered_zigzag_planes_u32(current: &[u8], previous: &[u8]) -> Vec<Vec<u8>> {
+    let n = current.len() / 4;
+    let mut p3 = vec![0u8; n]; // MSB (near-100% zero!)
+    let mut p2 = vec![0u8; n];
+    let mut p1 = vec![0u8; n];
+    let mut p0 = vec![0u8; n]; // LSB (highest entropy)
+    if current.len() >= PARALLEL_THRESHOLD {
+        const CHUNK: usize = 16 * 1024;
+        p3.par_chunks_mut(CHUNK)
+            .zip(p2.par_chunks_mut(CHUNK))
+            .zip(p1.par_chunks_mut(CHUNK))
+            .zip(p0.par_chunks_mut(CHUNK))
+            .enumerate()
+            .for_each(|(idx, (((c3, c2), c1), c0))| {
+                let off = idx * CHUNK * 4;
+                let cur_s = &current[off..off + c3.len() * 4];
+                let prev_s = &previous[off..off + c3.len() * 4];
+                for (i, (c, p)) in cur_s
+                    .chunks_exact(4)
+                    .zip(prev_s.chunks_exact(4))
+                    .enumerate()
+                {
+                    let oc = float_to_ordered_u32(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                    let op = float_to_ordered_u32(u32::from_le_bytes([p[0], p[1], p[2], p[3]]));
+                    let zz = zigzag_encode_i32(oc.wrapping_sub(op) as i32).to_le_bytes();
+                    c3[i] = zz[3];
+                    c2[i] = zz[2];
+                    c1[i] = zz[1];
+                    c0[i] = zz[0];
+                }
+            });
+    } else {
+        for (i, (c, p)) in current
+            .chunks_exact(4)
+            .zip(previous.chunks_exact(4))
+            .enumerate()
+        {
+            let oc = float_to_ordered_u32(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            let op = float_to_ordered_u32(u32::from_le_bytes([p[0], p[1], p[2], p[3]]));
+            let zz = zigzag_encode_i32(oc.wrapping_sub(op) as i32).to_le_bytes();
+            p3[i] = zz[3];
+            p2[i] = zz[2];
+            p1[i] = zz[1];
+            p0[i] = zz[0];
+        }
+    }
+    vec![p3, p2, p1, p0]
+}
+
+fn fused_decode_ordered_zigzag_planes_u32(
+    p3: &[u8],
+    p2: &[u8],
+    p1: &[u8],
+    p0: &[u8],
+    previous: &[u8],
+) -> Vec<u8> {
+    let total = previous.len();
+    let mut out = vec![0u8; total];
+    if total >= PARALLEL_THRESHOLD {
+        const CHUNK: usize = 64 * 1024;
+        out.par_chunks_mut(CHUNK).enumerate().for_each(|(idx, dst)| {
+            let byte_off = idx * CHUNK;
+            let elem_off = byte_off / 4;
+            let cnt = dst.len() / 4;
+            let c3 = &p3[elem_off..elem_off + cnt];
+            let c2 = &p2[elem_off..elem_off + cnt];
+            let c1 = &p1[elem_off..elem_off + cnt];
+            let c0 = &p0[elem_off..elem_off + cnt];
+            let prev_s = &previous[byte_off..byte_off + dst.len()];
+            for (i, (o, p)) in dst
+                .chunks_exact_mut(4)
+                .zip(prev_s.chunks_exact(4))
+                .enumerate()
+            {
+                let zz = u32::from_le_bytes([c0[i], c1[i], c2[i], c3[i]]);
+                let diff = zigzag_decode_u32(zz) as u32;
+                let op = float_to_ordered_u32(u32::from_le_bytes([p[0], p[1], p[2], p[3]]));
+                let restored = ordered_to_float_u32(op.wrapping_add(diff)).to_le_bytes();
+                o.copy_from_slice(&restored);
+            }
+        });
+    } else {
+        for (i, (o, p)) in out
+            .chunks_exact_mut(4)
+            .zip(previous.chunks_exact(4))
+            .enumerate()
+        {
+            let zz = u32::from_le_bytes([p0[i], p1[i], p2[i], p3[i]]);
+            let diff = zigzag_decode_u32(zz) as u32;
+            let op = float_to_ordered_u32(u32::from_le_bytes([p[0], p[1], p[2], p[3]]));
+            let restored = ordered_to_float_u32(op.wrapping_add(diff)).to_le_bytes();
+            o.copy_from_slice(&restored);
+        }
+    }
+    out
+}
+
+fn fused_ordered_zigzag_planes_u64(current: &[u8], previous: &[u8]) -> Vec<Vec<u8>> {
+    let n = current.len() / 8;
+    let mut planes: Vec<Vec<u8>> = (0..8).map(|_| vec![0u8; n]).collect();
+    for (i, (c, p)) in current
+        .chunks_exact(8)
+        .zip(previous.chunks_exact(8))
+        .enumerate()
+    {
+        let oc = float_to_ordered_u64(u64::from_le_bytes(c.try_into().unwrap()));
+        let op = float_to_ordered_u64(u64::from_le_bytes(p.try_into().unwrap()));
+        let zz = zigzag_encode_i64(oc.wrapping_sub(op) as i64).to_le_bytes();
+        for b in 0..8 {
+            planes[7 - b][i] = zz[b];
+        }
+    }
+    planes
+}
+
+fn fused_decode_ordered_zigzag_planes_u64(planes: &[&[u8]], previous: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; previous.len()];
+    for (i, (o, p)) in out
+        .chunks_exact_mut(8)
+        .zip(previous.chunks_exact(8))
+        .enumerate()
+    {
+        let zz_bytes = [
+            planes[7][i],
+            planes[6][i],
+            planes[5][i],
+            planes[4][i],
+            planes[3][i],
+            planes[2][i],
+            planes[1][i],
+            planes[0][i],
+        ];
+        let diff = zigzag_decode_u64(u64::from_le_bytes(zz_bytes)) as u64;
+        let op = float_to_ordered_u64(u64::from_le_bytes(p.try_into().unwrap()));
+        let restored = ordered_to_float_u64(op.wrapping_add(diff)).to_le_bytes();
+        o.copy_from_slice(&restored);
+    }
+    out
+}
+
+fn fused_xor_planes_u16(current: &[u8], previous: &[u8]) -> Vec<Vec<u8>> {
+    let n = current.len() / 2;
+    let mut p0 = vec![0u8; n];
+    let mut p1 = vec![0u8; n];
+    if current.len() >= PARALLEL_THRESHOLD {
+        const CHUNK: usize = 32 * 1024;
+        p0.par_chunks_mut(CHUNK)
+            .zip(p1.par_chunks_mut(CHUNK))
+            .enumerate()
+            .for_each(|(idx, (c0, c1))| {
+                let off = idx * CHUNK * 2;
+                let cur_s = &current[off..off + c0.len() * 2];
+                let prev_s = &previous[off..off + c0.len() * 2];
+                for (i, (c, p)) in cur_s
+                    .chunks_exact(2)
+                    .zip(prev_s.chunks_exact(2))
+                    .enumerate()
+                {
+                    c0[i] = c[0] ^ p[0];
+                    c1[i] = c[1] ^ p[1];
+                }
+            });
+    } else {
+        for (i, (c, p)) in current
+            .chunks_exact(2)
+            .zip(previous.chunks_exact(2))
+            .enumerate()
+        {
+            p0[i] = c[0] ^ p[0];
+            p1[i] = c[1] ^ p[1];
+        }
+    }
+    vec![p0, p1]
+}
+
+fn fused_decode_xor_planes_u16(p0: &[u8], p1: &[u8], previous: &[u8]) -> Vec<u8> {
+    let total = previous.len();
+    let mut out = vec![0u8; total];
+    if total >= PARALLEL_THRESHOLD {
+        const CHUNK: usize = 64 * 1024;
+        out.par_chunks_mut(CHUNK).enumerate().for_each(|(idx, dst)| {
+            let byte_off = idx * CHUNK;
+            let elem_off = byte_off / 2;
+            let cnt = dst.len() / 2;
+            let c0 = &p0[elem_off..elem_off + cnt];
+            let c1 = &p1[elem_off..elem_off + cnt];
+            let prev_s = &previous[byte_off..byte_off + dst.len()];
+            for (i, (o, p)) in dst
+                .chunks_exact_mut(2)
+                .zip(prev_s.chunks_exact(2))
+                .enumerate()
+            {
+                o[0] = c0[i] ^ p[0];
+                o[1] = c1[i] ^ p[1];
+            }
+        });
+    } else {
+        for (i, (o, p)) in out
+            .chunks_exact_mut(2)
+            .zip(previous.chunks_exact(2))
+            .enumerate()
+        {
+            o[0] = p0[i] ^ p[0];
+            o[1] = p1[i] ^ p[1];
+        }
+    }
+    out
+}
+
+fn fused_xor_planes_u32(current: &[u8], previous: &[u8]) -> Vec<Vec<u8>> {
+    let n = current.len() / 4;
+    let mut p0 = vec![0u8; n];
+    let mut p1 = vec![0u8; n];
+    let mut p2 = vec![0u8; n];
+    let mut p3 = vec![0u8; n];
+    if current.len() >= PARALLEL_THRESHOLD {
+        const CHUNK: usize = 16 * 1024;
+        p0.par_chunks_mut(CHUNK)
+            .zip(p1.par_chunks_mut(CHUNK))
+            .zip(p2.par_chunks_mut(CHUNK))
+            .zip(p3.par_chunks_mut(CHUNK))
+            .enumerate()
+            .for_each(|(idx, (((c0, c1), c2), c3))| {
+                let off = idx * CHUNK * 4;
+                let cur_s = &current[off..off + c0.len() * 4];
+                let prev_s = &previous[off..off + c0.len() * 4];
+                for (i, (c, p)) in cur_s
+                    .chunks_exact(4)
+                    .zip(prev_s.chunks_exact(4))
+                    .enumerate()
+                {
+                    c0[i] = c[0] ^ p[0];
+                    c1[i] = c[1] ^ p[1];
+                    c2[i] = c[2] ^ p[2];
+                    c3[i] = c[3] ^ p[3];
+                }
+            });
+    } else {
+        for (i, (c, p)) in current
+            .chunks_exact(4)
+            .zip(previous.chunks_exact(4))
+            .enumerate()
+        {
+            p0[i] = c[0] ^ p[0];
+            p1[i] = c[1] ^ p[1];
+            p2[i] = c[2] ^ p[2];
+            p3[i] = c[3] ^ p[3];
+        }
+    }
+    vec![p0, p1, p2, p3]
+}
+
+fn fused_decode_xor_planes_u32(
+    p0: &[u8],
+    p1: &[u8],
+    p2: &[u8],
+    p3: &[u8],
+    previous: &[u8],
+) -> Vec<u8> {
+    let total = previous.len();
+    let mut out = vec![0u8; total];
+    if total >= PARALLEL_THRESHOLD {
+        const CHUNK: usize = 64 * 1024;
+        out.par_chunks_mut(CHUNK).enumerate().for_each(|(idx, dst)| {
+            let byte_off = idx * CHUNK;
+            let elem_off = byte_off / 4;
+            let cnt = dst.len() / 4;
+            let c0 = &p0[elem_off..elem_off + cnt];
+            let c1 = &p1[elem_off..elem_off + cnt];
+            let c2 = &p2[elem_off..elem_off + cnt];
+            let c3 = &p3[elem_off..elem_off + cnt];
+            let prev_s = &previous[byte_off..byte_off + dst.len()];
+            for (i, (o, p)) in dst
+                .chunks_exact_mut(4)
+                .zip(prev_s.chunks_exact(4))
+                .enumerate()
+            {
+                o[0] = c0[i] ^ p[0];
+                o[1] = c1[i] ^ p[1];
+                o[2] = c2[i] ^ p[2];
+                o[3] = c3[i] ^ p[3];
+            }
+        });
+    } else {
+        for (i, (o, p)) in out
+            .chunks_exact_mut(4)
+            .zip(previous.chunks_exact(4))
+            .enumerate()
+        {
+            o[0] = p0[i] ^ p[0];
+            o[1] = p1[i] ^ p[1];
+            o[2] = p2[i] ^ p[2];
+            o[3] = p3[i] ^ p[3];
+        }
+    }
+    out
 }
 
 // =============================================================================
@@ -273,6 +1609,10 @@ pub struct DeltaStats {
 pub struct DeltaCompressor {
     config: CompressionConfig,
     compressor: CheckpointCompressor,
+    /// Delta encoding mode (Xor vs FloatOrderedZigZag).
+    delta_encoding: DeltaEncoding,
+    /// Whether to bypass zstd on high-entropy byte planes.
+    entropy_bypass: bool,
     /// Reference store: ordered list of (key, signature) pairs.
     /// Linear search is faster than HashMap for small collections (max_references <= ~10).
     references: Vec<(String, CheckpointSignature)>,
@@ -308,10 +1648,49 @@ impl DeltaCompressor {
         Self {
             compressor: CheckpointCompressor::new(config.clone()),
             config,
+            delta_encoding: DeltaEncoding::Xor,
+            entropy_bypass: false,
             references: Vec::new(),
             latest_key: None,
             max_references: 2,
         }
+    }
+
+    /// Create a delta compressor optimized for dense ML training updates (AdamW/SGD).
+    ///
+    /// Uses order-preserving IEEE-754 ULP ZigZag delta encoding with fused byte-plane
+    /// splitting and Shannon-entropy bypass for incompressible mantissa planes.
+    #[must_use]
+    pub fn for_training(config: CompressionConfig) -> Self {
+        Self::new(config)
+            .with_delta_encoding(DeltaEncoding::FloatOrderedZigZag)
+            .with_entropy_bypass(true)
+    }
+
+    /// Configure the delta encoding strategy.
+    #[must_use]
+    pub fn with_delta_encoding(mut self, encoding: DeltaEncoding) -> Self {
+        self.delta_encoding = encoding;
+        self
+    }
+
+    /// Enable or disable Shannon-entropy bypass for high-entropy mantissa planes.
+    #[must_use]
+    pub fn with_entropy_bypass(mut self, enabled: bool) -> Self {
+        self.entropy_bypass = enabled;
+        self
+    }
+
+    /// Get the active delta encoding strategy.
+    #[must_use]
+    pub fn delta_encoding(&self) -> DeltaEncoding {
+        self.delta_encoding
+    }
+
+    /// Check whether high-entropy plane bypass is enabled.
+    #[must_use]
+    pub fn entropy_bypass(&self) -> bool {
+        self.entropy_bypass
     }
 
     /// Set the maximum number of references to keep.
@@ -360,12 +1739,28 @@ impl DeltaCompressor {
         let (compressed, stats) = if let Some(ref_sig) = reference {
             // Check if sizes match (required for delta encoding)
             if ref_sig.size == data.len() {
-                // Compute delta once, then reuse for sparsity and compression
-                let delta = DeltaEncoder::encode(data, Some(ref_sig.data()));
-                let sparsity = DeltaEncoder::sparsity(&delta);
-
-                // Compress the pre-computed delta (byte group + zstd only, no redundant XOR)
-                let compressed = self.compressor.compress(&delta, dtype)?;
+                let (compressed, sparsity) =
+                    if self.delta_encoding == DeltaEncoding::FloatOrderedZigZag
+                        || self.entropy_bypass
+                    {
+                        let compressed = compress_structured_delta(
+                            data,
+                            Some(ref_sig.data()),
+                            dtype,
+                            self.delta_encoding,
+                            self.config.zstd_level,
+                            self.entropy_bypass,
+                        )?;
+                        // Estimate sparsity cheaply or report 0.0 when fused without extra pass
+                        let sparsity = 0.0;
+                        (compressed, sparsity)
+                    } else {
+                        // Legacy XOR path: compute delta once, reuse for sparsity and compression
+                        let delta = DeltaEncoder::encode(data, Some(ref_sig.data()));
+                        let sparsity = DeltaEncoder::sparsity(&delta);
+                        let compressed = self.compressor.compress(&delta, dtype)?;
+                        (compressed, sparsity)
+                    };
 
                 let stats = DeltaStats {
                     original_size: data.len(),
@@ -406,12 +1801,25 @@ impl DeltaCompressor {
 
         let (compressed, stats) = if let Some(ref_sig) = reference {
             if ref_sig.size == data.len() {
-                // Compute delta once, then reuse for sparsity and compression
-                let delta = DeltaEncoder::encode(data, Some(ref_sig.data()));
-                let sparsity = DeltaEncoder::sparsity(&delta);
-
-                // Compress the pre-computed delta (byte group + zstd only, no redundant XOR)
-                let compressed = self.compressor.compress(&delta, dtype)?;
+                let (compressed, sparsity) =
+                    if self.delta_encoding == DeltaEncoding::FloatOrderedZigZag
+                        || self.entropy_bypass
+                    {
+                        let compressed = compress_structured_delta(
+                            data,
+                            Some(ref_sig.data()),
+                            dtype,
+                            self.delta_encoding,
+                            self.config.zstd_level,
+                            self.entropy_bypass,
+                        )?;
+                        (compressed, 0.0)
+                    } else {
+                        let delta = DeltaEncoder::encode(data, Some(ref_sig.data()));
+                        let sparsity = DeltaEncoder::sparsity(&delta);
+                        let compressed = self.compressor.compress(&delta, dtype)?;
+                        (compressed, sparsity)
+                    };
 
                 let stats = DeltaStats {
                     original_size: data.len(),
@@ -525,7 +1933,18 @@ impl DeltaCompressor {
     #[cold]
     #[inline(never)]
     fn compress_standalone(&self, data: &[u8], dtype: DType) -> Result<(Vec<u8>, DeltaStats)> {
-        let compressed = self.compressor.compress(data, dtype)?;
+        let compressed = if self.entropy_bypass {
+            compress_structured_delta(
+                data,
+                None,
+                dtype,
+                self.delta_encoding,
+                self.config.zstd_level,
+                true,
+            )?
+        } else {
+            self.compressor.compress(data, dtype)?
+        };
 
         let stats = DeltaStats {
             original_size: data.len(),
@@ -892,5 +2311,248 @@ mod tests {
         assert_eq!(compressor.reference_count(), 3);
         assert!(compressor.has_reference("d"));
         assert_eq!(compressor.latest_reference(), Some("d"));
+    }
+
+    // =========================================================================
+    // Order-preserving IEEE-754 + ZigZag + Structured Plane Compression Tests
+    // =========================================================================
+
+    #[test]
+    fn test_ordered_u16_and_zigzag_exhaustive_bijection() {
+        // Verify 100% lossless roundtrip for EVERY SINGLE 16-bit pattern (all 65,536 bf16/fp16 values)
+        for bits in 0..=u16::MAX {
+            let ord = float_to_ordered_u16(bits);
+            assert_eq!(ordered_to_float_u16(ord), bits, "failed for u16 {bits:#06x}");
+
+            let signed = bits as i16;
+            let zz = zigzag_encode_i16(signed);
+            assert_eq!(zigzag_decode_u16(zz), signed, "zigzag failed for {signed}");
+        }
+
+        // Verify adjacency across power-of-2 boundaries and across -0.0 / +0.0:
+        // bf16 0x3FFF (just below 2.0) -> 0x4000 (2.0): ordered diff = +1
+        let d_pow2 = float_to_ordered_u16(0x4000).wrapping_sub(float_to_ordered_u16(0x3FFF)) as i16;
+        assert_eq!(d_pow2, 1);
+        assert_eq!(zigzag_encode_i16(d_pow2), 2);
+
+        // -0.0 (0x8000) -> +0.0 (0x0000): ordered diff = +1
+        let d_zero = float_to_ordered_u16(0x0000).wrapping_sub(float_to_ordered_u16(0x8000)) as i16;
+        assert_eq!(d_zero, 1);
+    }
+
+    #[test]
+    fn test_ordered_u32_edge_cases_and_monotonicity() {
+        let specials: [u32; 14] = [
+            f32::NEG_INFINITY.to_bits(),
+            (-1e10f32).to_bits(),
+            (-1.0f32).to_bits(),
+            (-f32::MIN_POSITIVE).to_bits(),
+            0x8000_0001, // -smallest subnormal
+            (-0.0f32).to_bits(),
+            (0.0f32).to_bits(),
+            0x0000_0001, // +smallest subnormal
+            f32::MIN_POSITIVE.to_bits(),
+            1.0f32.to_bits(),
+            1e10f32.to_bits(),
+            f32::INFINITY.to_bits(),
+            0x7FC0_1234, // +qNaN with payload
+            0xFFC0_5678, // -qNaN with payload
+        ];
+
+        for &bits in &specials {
+            assert_eq!(ordered_to_float_u32(float_to_ordered_u32(bits)), bits);
+        }
+
+        // Monotonicity on ordered finite/infinite sequence (indices 0..12)
+        for pair in specials[..12].windows(2) {
+            assert!(
+                float_to_ordered_u32(pair[0]) < float_to_ordered_u32(pair[1]),
+                "Order violation between {:#010x} and {:#010x}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    #[test]
+    fn test_dense_adamw_bf16_ordered_zigzag_beats_xor_and_roundtrips() {
+        // Simulate realistic dense AdamW weight updates on BF16 weights:
+        // Every parameter is nudged by a small gradient step (+/- 1..4 ULPs, including
+        // crossings across power-of-2 boundaries and zero).
+        let num_params = 200_000usize;
+        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let mut prev = Vec::with_capacity(num_params * 2);
+        let mut curr = Vec::with_capacity(num_params * 2);
+
+        for _ in 0..num_params {
+            // Centered Gaussian-like weight ~ N(0, 0.05) using sum of uniforms
+            let u = ((next_u64() as f64) / (u64::MAX as f64)
+                + (next_u64() as f64) / (u64::MAX as f64)
+                - 1.0) as f32
+                * 0.08;
+            let w_prev = (u.to_bits() >> 16) as u16;
+            // Realistic AdamW step: small dense perturbation (~2e-4)
+            let step = (((next_u64() as f64) / (u64::MAX as f64) - 0.5) as f32) * 8e-4;
+            let w_curr = ((f32::from_bits((w_prev as u32) << 16) + step).to_bits() >> 16) as u16;
+
+            prev.extend_from_slice(&w_prev.to_le_bytes());
+            curr.extend_from_slice(&w_curr.to_le_bytes());
+        }
+
+        let legacy_comp = CheckpointCompressor::default();
+        let xor_compressed = legacy_comp
+            .compress_with_delta(&curr, DType::BFloat16, Some(&prev))
+            .unwrap();
+
+        let oz_compressed = compress_structured_delta(
+            &curr,
+            Some(&prev),
+            DType::BFloat16,
+            DeltaEncoding::FloatOrderedZigZag,
+            3,
+            true,
+        )
+        .unwrap();
+
+        // Verify 100% byte-for-byte lossless roundtrip
+        let decoded = decompress_structured_delta(
+            &oz_compressed,
+            DType::BFloat16,
+            curr.len(),
+            Some(&prev),
+        )
+        .unwrap();
+        assert_eq!(decoded, curr, "BF16 Ordered-ZigZag roundtrip must be bit-exact");
+
+        // Ordered-ZigZag must compress strictly better than raw XOR on dense AdamW updates
+        assert!(
+            oz_compressed.len() < xor_compressed.len(),
+            "Expected Ordered-ZigZag ({} B) < raw XOR ({} B) on dense AdamW bf16 updates",
+            oz_compressed.len(),
+            xor_compressed.len()
+        );
+    }
+
+    #[test]
+    fn test_dense_adamw_fp32_ordered_zigzag_beats_xor_and_roundtrips() {
+        let num_params = 100_000usize;
+        let mut rng = 0xCAFE_BABE_DEAD_BEEFu64;
+        let mut next_f32 = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((rng >> 40) as f32) / ((1u64 << 24) as f32)
+        };
+
+        let mut prev = Vec::with_capacity(num_params * 4);
+        let mut curr = Vec::with_capacity(num_params * 4);
+        for _ in 0..num_params {
+            let w = (next_f32() + next_f32() - 1.0) * 0.05;
+            let step = (next_f32() - 0.5) * 2e-4;
+            let w2 = w + step;
+            prev.extend_from_slice(&w.to_le_bytes());
+            curr.extend_from_slice(&w2.to_le_bytes());
+        }
+
+        let legacy_comp = CheckpointCompressor::default();
+        let xor_compressed = legacy_comp
+            .compress_with_delta(&curr, DType::Float32, Some(&prev))
+            .unwrap();
+
+        let oz_compressed = compress_structured_delta(
+            &curr,
+            Some(&prev),
+            DType::Float32,
+            DeltaEncoding::FloatOrderedZigZag,
+            3,
+            true,
+        )
+        .unwrap();
+
+        let decoded = decompress_structured_delta(
+            &oz_compressed,
+            DType::Float32,
+            curr.len(),
+            Some(&prev),
+        )
+        .unwrap();
+        assert_eq!(decoded, curr, "FP32 Ordered-ZigZag roundtrip must be bit-exact");
+        assert!(
+            oz_compressed.len() < xor_compressed.len(),
+            "Expected Ordered-ZigZag ({} B) < raw XOR ({} B) on dense AdamW fp32 updates",
+            oz_compressed.len(),
+            xor_compressed.len()
+        );
+    }
+
+    #[test]
+    fn test_delta_compressor_for_training_roundtrip() {
+        let mut compressor = DeltaCompressor::for_training(CompressionConfig::default());
+
+        // Step 1 (standalone exponent-aligned with entropy bypass)
+        let step1: Vec<u8> = (0..50_000u16)
+            .flat_map(|i| {
+                let w = ((i as f32 / 50_000.0) - 0.5) * 0.2;
+                ((w.to_bits() >> 16) as u16).to_le_bytes()
+            })
+            .collect();
+        let (c1, stats1) = compressor
+            .compress_checkpoint_with_dtype("step_1", &step1, DType::BFloat16)
+            .unwrap();
+        assert!(!stats1.used_delta);
+        assert!(is_structured_frame(&c1));
+
+        let d1 = compressor
+            .decompress_checkpoint(&c1, step1.len(), None, DType::BFloat16)
+            .unwrap();
+        assert_eq!(d1, step1);
+
+        // Step 2 (dense small updates across power-of-2 boundaries)
+        let step2: Vec<u8> = step1
+            .chunks_exact(2)
+            .enumerate()
+            .flat_map(|(idx, pair)| {
+                let b = u16::from_le_bytes([pair[0], pair[1]]);
+                let o = float_to_ordered_u16(b);
+                let delta = if idx % 2 == 0 { 1i16 } else { -1i16 };
+                ordered_to_float_u16(o.wrapping_add(delta as u16)).to_le_bytes()
+            })
+            .collect();
+        let (c2, stats2) = compressor
+            .compress_checkpoint_with_dtype("step_2", &step2, DType::BFloat16)
+            .unwrap();
+        assert!(stats2.used_delta);
+        assert!(stats2.ratio > 10.0, "Expected high ratio on 1-ULP dense updates, got {:.2}x", stats2.ratio);
+
+        let d2 = compressor
+            .decompress_checkpoint(
+                &c2,
+                step2.len(),
+                stats2.reference_key.as_deref(),
+                DType::BFloat16,
+            )
+            .unwrap();
+        assert_eq!(d2, step2);
+    }
+
+    #[test]
+    fn test_entropy_estimator_bounds() {
+        let zeros = vec![0u8; 8192];
+        assert!(estimate_plane_entropy(&zeros) < 0.01);
+
+        // Pseudo-random uniform bytes should have entropy close to 8.0
+        let mut s = 123456789u64;
+        let random: Vec<u8> = (0..16384)
+            .map(|_| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (s >> 56) as u8
+            })
+            .collect();
+        assert!(estimate_plane_entropy(&random) > 7.8);
     }
 }

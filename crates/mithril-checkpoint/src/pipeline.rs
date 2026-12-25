@@ -11,7 +11,10 @@ use mithril_core::Result;
 use crate::bytegroup::{
     byte_group_bf16_auto, byte_group_fp32_auto, byte_ungroup_bf16_auto, byte_ungroup_fp32_auto,
 };
-use crate::delta::DeltaEncoder;
+use crate::delta::{
+    compress_structured_delta, decompress_structured_delta, is_structured_frame, DeltaEncoder,
+    DeltaEncoding,
+};
 use crate::quantize::{QuantizeConfig, QuantizeError, QuantizedTensor, Quantizer};
 
 /// Configuration for checkpoint compression.
@@ -127,6 +130,10 @@ impl CheckpointCompressor {
 
     /// Decompress tensor data with optional byte ungrouping based on dtype.
     ///
+    /// Automatically detects `MDF1` structured per-plane frames (e.g., from
+    /// [`compress_exponent_aligned`](Self::compress_exponent_aligned)) as well as
+    /// legacy raw zstd streams.
+    ///
     /// # Arguments
     /// * `data` - Compressed bytes
     /// * `dtype` - Data type of the tensor (determines ungrouping strategy)
@@ -135,6 +142,10 @@ impl CheckpointCompressor {
     /// # Returns
     /// Decompressed bytes matching original tensor data.
     pub fn decompress(&self, data: &[u8], dtype: DType, original_size: usize) -> Result<Vec<u8>> {
+        if is_structured_frame(data) {
+            return decompress_structured_delta(data, dtype, original_size, None);
+        }
+
         let decompressed = self.compressor.decompress_exact(data, original_size)?;
 
         if !self.config.byte_grouping || decompressed.is_empty() {
@@ -148,6 +159,51 @@ impl CheckpointCompressor {
         };
 
         Ok(ungrouped)
+    }
+
+    /// Compress standalone tensor data using ZipNN-style exponent-aligned bit-rotation
+    /// (`rotate_left(1)`), parallel per-plane zstd, and optional Shannon-entropy bypass
+    /// for incompressible mantissa planes (arXiv:2411.05239).
+    ///
+    /// Output is a self-describing `MDF1` frame decoded transparently by [`decompress`](Self::decompress)
+    /// and [`decompress_with_delta`](Self::decompress_with_delta).
+    pub fn compress_exponent_aligned(
+        &self,
+        data: &[u8],
+        dtype: DType,
+        entropy_bypass: bool,
+    ) -> Result<Vec<u8>> {
+        compress_structured_delta(
+            data,
+            None,
+            dtype,
+            DeltaEncoding::Xor,
+            self.config.zstd_level,
+            entropy_bypass,
+        )
+    }
+
+    /// Compress tensor data with configurable delta encoding and optional high-entropy plane bypass.
+    ///
+    /// Uses a fused single-pass delta + byte-plane transform followed by parallel per-plane zstd
+    /// compression (`MDF1` frame). Recommended for dense realistic AdamW/SGD training updates
+    /// (`DeltaEncoding::FloatOrderedZigZag`, `entropy_bypass = true`).
+    pub fn compress_with_delta_encoding(
+        &self,
+        data: &[u8],
+        dtype: DType,
+        previous: Option<&[u8]>,
+        encoding: DeltaEncoding,
+        entropy_bypass: bool,
+    ) -> Result<Vec<u8>> {
+        compress_structured_delta(
+            data,
+            previous,
+            dtype,
+            encoding,
+            self.config.zstd_level,
+            entropy_bypass,
+        )
     }
 
     /// Compress tensor data with delta encoding against a previous checkpoint.
@@ -228,6 +284,10 @@ impl CheckpointCompressor {
         original_size: usize,
         previous: Option<&[u8]>,
     ) -> Result<Vec<u8>> {
+        if is_structured_frame(data) {
+            return decompress_structured_delta(data, dtype, original_size, previous);
+        }
+
         // Step 1: Zstd decompress
         let decompressed = self.compressor.decompress_exact(data, original_size)?;
 
