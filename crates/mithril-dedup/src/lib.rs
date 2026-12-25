@@ -34,11 +34,10 @@ pub mod minhash;
 pub mod semantic;
 pub mod streaming;
 
-use cluster::UnionFind;
-use lsh::{DocId, LshIndex};
+use lsh::LshIndex;
 use minhash::{MinHashSignature, MinHasher, DEFAULT_NGRAM_SIZE, DEFAULT_NUM_PERMUTATIONS};
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use thiserror::Error;
 
 pub use distributed::{
@@ -186,52 +185,44 @@ impl Deduplicator {
             .map(|text| self.hasher.signature_from_text(text))
             .collect();
 
-        // Build LSH index
-        let mut lsh = LshIndex::with_threshold(self.config.num_permutations, self.config.threshold);
-        for (i, sig) in signatures.iter().enumerate() {
-            lsh.insert(i as DocId, sig);
-        }
+        // Build LSH index in parallel across bands with pre-allocated band maps
+        let mut lsh = LshIndex::with_threshold_and_capacity(
+            self.config.num_permutations,
+            self.config.threshold,
+            texts.len(),
+        );
+        lsh.insert_batch_par(&signatures);
 
-        // Get candidate pairs
-        let candidates = lsh.candidates_vec();
-        let candidate_count = candidates.len();
-
-        // Verify candidates and build union-find
-        let mut uf = UnionFind::new(texts.len());
-        let mut verified_count = 0;
-
-        for (id1, id2) in candidates {
-            let i = id1 as usize;
-            let j = id2 as usize;
-
-            let is_duplicate = if self.config.verify_candidates {
-                let sim = MinHasher::similarity(&signatures[i], &signatures[j]);
-                sim >= self.config.threshold
-            } else {
-                true
-            };
-
-            if is_duplicate {
-                uf.union(i, j);
-                verified_count += 1;
-            }
-        }
+        // Cluster candidates in O(B) per bucket via star-linking / verified representatives
+        let (mut uf, candidate_count, verified_count) = if self.config.verify_candidates {
+            let threshold = self.config.threshold;
+            lsh.cluster_with_verifier(texts.len(), |id1, id2| {
+                MinHasher::similarity(&signatures[id1 as usize], &signatures[id2 as usize])
+                    >= threshold
+            })
+        } else {
+            let uf = lsh.cluster_candidates(texts.len());
+            let star_edges: usize = lsh.collision_buckets().map(|b| b.len() - 1).sum();
+            (uf, star_edges, star_edges)
+        };
 
         // Extract clusters
         let clusters = uf.duplicate_clusters();
 
         // Determine which documents to keep and remove
-        let mut keep_indices = Vec::new();
+        let mut keep_indices = Vec::with_capacity(texts.len());
         let mut remove_indices = Vec::new();
-        let mut cluster_map: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut cluster_map: HashMap<usize, Vec<usize>> = HashMap::with_capacity(clusters.len());
 
         // First, handle clustered documents
-        let mut in_cluster = HashSet::new();
+        let mut in_cluster = vec![false; texts.len()];
         for members in clusters.values() {
-            in_cluster.extend(members.iter().copied());
+            for &m in members {
+                in_cluster[m] = true;
+            }
             // Keep the representative (first member when sorted)
             let mut sorted_members = members.clone();
-            sorted_members.sort();
+            sorted_members.sort_unstable();
             let representative = sorted_members[0];
             keep_indices.push(representative);
 
@@ -242,14 +233,14 @@ impl Deduplicator {
         }
 
         // Add non-clustered documents to keep list
-        for i in 0..texts.len() {
-            if !in_cluster.contains(&i) {
+        for (i, &clustered) in in_cluster.iter().enumerate() {
+            if !clustered {
                 keep_indices.push(i);
             }
         }
 
-        keep_indices.sort();
-        remove_indices.sort();
+        keep_indices.sort_unstable();
+        remove_indices.sort_unstable();
 
         let elapsed = start.elapsed().as_secs_f64();
 

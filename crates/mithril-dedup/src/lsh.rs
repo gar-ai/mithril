@@ -1,14 +1,116 @@
 //! Locality-Sensitive Hashing (LSH) for efficient candidate pair generation.
 //!
 //! LSH groups similar documents into buckets based on their MinHash signatures,
-//! allowing O(n) candidate pair generation instead of O(n^2).
+//! allowing O(n) candidate generation instead of O(n^2).
+//!
+//! ## Optimizations
+//! - **Zero-allocation band hashing**: Hashes `&[u64]` band slices directly as bytes
+//!   without heap-allocating a `Vec<u8>` per band.
+//! - **Identity hasher for bucket maps**: Band keys are already uniform 64-bit `xxh3`
+//!   hashes, eliminating redundant SipHash overhead on every insert.
+//! - **O(B) star-linking and verified-representative Union-Find clustering**:
+//!   Prevents quadratic `O(B^2)` blowups on large boilerplate duplicate buckets.
 
+use crate::cluster::UnionFind;
 use crate::minhash::MinHashSignature;
 use mithril_core::hashing::hash_with_seed;
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 
 /// Document ID type.
 pub type DocId = u64;
+
+/// Maximum distinct component representatives tracked per collision bucket during
+/// verified clustering. Guarantees strict `O(B)` work even under adversarial collisions
+/// while handling false-positive anchor documents cleanly.
+const MAX_BUCKET_REPS: usize = 8;
+
+/// Identity hasher for pre-hashed `u64` band keys (already produced by xxHash3).
+#[derive(Default)]
+struct IdentityHasher(u64);
+
+impl Hasher for IdentityHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = hash_with_seed(bytes, 0);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+
+type IdentityBuildHasher = BuildHasherDefault<IdentityHasher>;
+
+/// Hash a slice of `u64` signature values into a single `u64` band hash with zero allocation.
+#[inline]
+pub(crate) fn hash_band_values(values: &[u64]) -> u64 {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `values` is a valid aligned slice of initialized `u64`s, `u8` has
+        // alignment 1 and no invalid bit patterns, and the returned slice lifetime is
+        // bounded by `values`. On little-endian targets this yields the exact same
+        // bytes as `values.iter().flat_map(|v| v.to_le_bytes())`.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
+        };
+        hash_with_seed(bytes, 0)
+    }
+
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut stack_buf = [0u8; 256];
+        let byte_len = std::mem::size_of_val(values);
+        if byte_len <= stack_buf.len() {
+            for (i, &v) in values.iter().enumerate() {
+                stack_buf[i * 8..(i + 1) * 8].copy_from_slice(&v.to_le_bytes());
+            }
+            hash_with_seed(&stack_buf[..byte_len], 0)
+        } else {
+            let mut bytes = Vec::with_capacity(byte_len);
+            for &v in values {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            hash_with_seed(&bytes, 0)
+        }
+    }
+}
+
+/// Inline bucket storage that avoids heap-allocating a `Vec<DocId>` for singleton buckets
+/// (the common case for unique documents in LSH).
+#[derive(Clone, Debug)]
+enum Bucket {
+    Single(DocId),
+    Multi(Vec<DocId>),
+}
+
+impl Bucket {
+    #[inline]
+    fn push(&mut self, doc_id: DocId) {
+        match self {
+            Bucket::Single(first) => {
+                let first_id = *first;
+                *self = Bucket::Multi(vec![first_id, doc_id]);
+            }
+            Bucket::Multi(vec) => vec.push(doc_id),
+        }
+    }
+
+    #[inline]
+    fn as_multi(&self) -> Option<&[DocId]> {
+        match self {
+            Bucket::Single(_) => None,
+            Bucket::Multi(vec) => Some(vec.as_slice()),
+        }
+    }
+}
 
 /// LSH index for finding candidate duplicate pairs.
 ///
@@ -19,8 +121,8 @@ pub struct LshIndex {
     num_bands: usize,
     /// Rows per band.
     rows_per_band: usize,
-    /// Buckets for each band: band_id -> hash -> doc_ids.
-    buckets: Vec<HashMap<u64, Vec<DocId>>>,
+    /// Buckets for each band: band_id -> hash -> bucket.
+    buckets: Vec<HashMap<u64, Bucket, IdentityBuildHasher>>,
 }
 
 impl LshIndex {
@@ -34,7 +136,23 @@ impl LshIndex {
         Self {
             num_bands,
             rows_per_band,
-            buckets: (0..num_bands).map(|_| HashMap::new()).collect(),
+            buckets: (0..num_bands)
+                .map(|_| HashMap::with_hasher(IdentityBuildHasher::default()))
+                .collect(),
+        }
+    }
+
+    /// Create a new LSH index with pre-allocated bucket capacity per band.
+    #[must_use]
+    pub fn with_capacity(num_bands: usize, rows_per_band: usize, expected_docs: usize) -> Self {
+        Self {
+            num_bands,
+            rows_per_band,
+            buckets: (0..num_bands)
+                .map(|_| {
+                    HashMap::with_capacity_and_hasher(expected_docs, IdentityBuildHasher::default())
+                })
+                .collect(),
         }
     }
 
@@ -48,6 +166,17 @@ impl LshIndex {
     pub fn with_threshold(num_permutations: usize, threshold: f64) -> Self {
         let (num_bands, rows_per_band) = Self::optimize_params(num_permutations, threshold);
         Self::new(num_bands, rows_per_band)
+    }
+
+    /// Create LSH index with target similarity threshold and pre-allocated capacity.
+    #[must_use]
+    pub fn with_threshold_and_capacity(
+        num_permutations: usize,
+        threshold: f64,
+        expected_docs: usize,
+    ) -> Self {
+        let (num_bands, rows_per_band) = Self::optimize_params(num_permutations, threshold);
+        Self::with_capacity(num_bands, rows_per_band, expected_docs)
     }
 
     /// Find optimal band/row parameters for the given threshold.
@@ -103,21 +232,69 @@ impl LshIndex {
 
             self.buckets[band]
                 .entry(band_hash)
-                .or_default()
-                .push(doc_id);
+                .and_modify(|bucket| bucket.push(doc_id))
+                .or_insert(Bucket::Single(doc_id));
         }
     }
 
-    /// Hash a band of signature values to a single u64.
-    fn hash_band(&self, values: &[u64]) -> u64 {
-        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        hash_with_seed(&bytes, 0)
+    /// Insert a contiguous batch of signatures (`doc_id = 0..signatures.len()`) in parallel
+    /// across LSH bands using rayon.
+    pub fn insert_batch_par(&mut self, signatures: &[MinHashSignature]) {
+        if signatures.is_empty() {
+            return;
+        }
+        let rows = self.rows_per_band;
+        let min_len = self.num_bands * rows;
+        debug_assert!(signatures.iter().all(|s| s.len() >= min_len));
+
+        // Parallelize across independent band hashmaps when the batch is large enough.
+        if signatures.len() >= 256 && self.num_bands > 1 {
+            self.buckets
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(band, band_map)| {
+                    let start = band * rows;
+                    let end = start + rows;
+                    for (doc_idx, sig) in signatures.iter().enumerate() {
+                        let band_hash = hash_band_values(&sig.values[start..end]);
+                        let doc_id = doc_idx as DocId;
+                        band_map
+                            .entry(band_hash)
+                            .and_modify(|bucket| bucket.push(doc_id))
+                            .or_insert(Bucket::Single(doc_id));
+                    }
+                });
+        } else {
+            for (doc_idx, sig) in signatures.iter().enumerate() {
+                self.insert(doc_idx as DocId, sig);
+            }
+        }
     }
 
-    /// Get all candidate pairs from the index.
+    /// Hash a band of signature values to a single u64 without heap allocation.
+    #[inline]
+    fn hash_band(&self, values: &[u64]) -> u64 {
+        hash_band_values(values)
+    }
+
+    /// Iterate over all buckets containing more than one document.
+    pub fn collision_buckets(&self) -> impl Iterator<Item = &[DocId]> + '_ {
+        self.buckets
+            .iter()
+            .flat_map(|band_buckets| band_buckets.values())
+            .filter_map(Bucket::as_multi)
+    }
+
+    /// Get all candidate pairs from the index (all-pairs per bucket).
     ///
     /// Returns an iterator over unique (doc_id1, doc_id2) pairs where
     /// doc_id1 < doc_id2 and the documents share at least one bucket.
+    ///
+    /// Note: For datasets with large duplicate clusters (boilerplate buckets),
+    /// prefer [`candidate_star_pairs`](Self::candidate_star_pairs),
+    /// [`cluster_candidates`](Self::cluster_candidates), or
+    /// [`cluster_with_verifier`](Self::cluster_with_verifier) which run in `O(B)`
+    /// per bucket instead of `O(B^2)`.
     pub fn candidates(&self) -> impl Iterator<Item = (DocId, DocId)> + '_ {
         let mut seen = HashSet::new();
 
@@ -126,7 +303,7 @@ impl LshIndex {
             .flat_map(|band_buckets| {
                 band_buckets
                     .values()
-                    .filter(|bucket| bucket.len() > 1)
+                    .filter_map(Bucket::as_multi)
                     .flat_map(|bucket| {
                         bucket.iter().enumerate().flat_map(move |(i, &id1)| {
                             bucket[i + 1..].iter().map(move |&id2| {
@@ -149,25 +326,128 @@ impl LshIndex {
         self.candidates().collect()
     }
 
+    /// Generate O(B) star-linked candidate pairs per collision bucket.
+    ///
+    /// Links each bucket's anchor (`bucket[0]`) to every other document in the bucket,
+    /// yielding at most `B - 1` pairs per bucket instead of `B * (B - 1) / 2` while
+    /// preserving connected components for duplicate clustering.
+    #[must_use]
+    pub fn candidate_star_pairs(&self) -> Vec<(DocId, DocId)> {
+        let mut seen = HashSet::new();
+        let mut pairs = Vec::new();
+
+        for bucket in self.collision_buckets() {
+            let anchor = bucket[0];
+            for &id in &bucket[1..] {
+                let pair = if anchor < id {
+                    (anchor, id)
+                } else {
+                    (id, anchor)
+                };
+                if seen.insert(pair) {
+                    pairs.push(pair);
+                }
+            }
+        }
+
+        pairs
+    }
+
+    /// Cluster candidate duplicates directly into a [`UnionFind`] using O(B) star-linking.
+    ///
+    /// Performs zero intermediate pair allocations and avoids `O(B^2)` blowups on
+    /// boilerplate buckets. Expects document IDs to be in `0..num_docs`.
+    #[must_use]
+    pub fn cluster_candidates(&self, num_docs: usize) -> UnionFind {
+        let mut uf = UnionFind::new(num_docs);
+
+        for bucket in self.collision_buckets() {
+            let anchor = bucket[0] as usize;
+            if anchor >= num_docs {
+                continue;
+            }
+            for &id in &bucket[1..] {
+                let d = id as usize;
+                if d < num_docs {
+                    uf.union(anchor, d);
+                }
+            }
+        }
+
+        uf
+    }
+
+    /// Cluster candidate duplicates into a [`UnionFind`] with verification in O(B) per bucket.
+    ///
+    /// Tracks a bounded set of cluster representatives per bucket (avoiding missed clusters
+    /// if `bucket[0]` is a false-positive collision) and skips already-merged documents across
+    /// bands in `O(α(n))` time. Returns `(union_find, candidate_checks, verified_merges)`.
+    pub fn cluster_with_verifier<F>(&self, num_docs: usize, mut verify: F) -> (UnionFind, usize, usize)
+    where
+        F: FnMut(DocId, DocId) -> bool,
+    {
+        let mut uf = UnionFind::new(num_docs);
+        let mut candidate_checks = 0usize;
+        let mut verified_merges = 0usize;
+        let mut reps: Vec<usize> = Vec::with_capacity(MAX_BUCKET_REPS);
+
+        for bucket in self.collision_buckets() {
+            reps.clear();
+            for &doc_id in bucket {
+                let d = doc_id as usize;
+                if d >= num_docs {
+                    continue;
+                }
+
+                let mut matched = false;
+                for &rep in &reps {
+                    // Fast path: already merged in an earlier band
+                    if uf.find(d) == uf.find(rep) {
+                        matched = true;
+                        break;
+                    }
+
+                    candidate_checks += 1;
+                    if verify(rep as DocId, doc_id) {
+                        uf.union(rep, d);
+                        verified_merges += 1;
+                        matched = true;
+                        break;
+                    }
+                }
+
+                if !matched && reps.len() < MAX_BUCKET_REPS {
+                    reps.push(d);
+                }
+            }
+        }
+
+        (uf, candidate_checks, verified_merges)
+    }
+
     /// Get the number of buckets with multiple documents.
     #[must_use]
     pub fn num_collision_buckets(&self) -> usize {
-        self.buckets
-            .iter()
-            .flat_map(|band| band.values())
-            .filter(|bucket| bucket.len() > 1)
-            .count()
+        self.collision_buckets().count()
     }
 
     /// Get the total number of documents in the index.
     #[must_use]
     pub fn num_documents(&self) -> usize {
-        // Count unique doc IDs across all buckets
+        // Every inserted document is placed into band 0, so scanning band 0 suffices.
+        let Some(first_band) = self.buckets.first() else {
+            return 0;
+        };
         let mut seen = HashSet::new();
-        for band in &self.buckets {
-            for docs in band.values() {
-                for &doc_id in docs {
-                    seen.insert(doc_id);
+        for bucket in first_band.values() {
+            match bucket {
+                Bucket::Single(doc_id) => {
+                    seen.insert(*doc_id);
+                }
+                Bucket::Multi(docs) => {
+                    for &doc_id in docs {
+                        seen.insert(doc_id);
+                    }
                 }
             }
         }
@@ -346,5 +626,68 @@ mod tests {
         // Pair should be (5, 10) not (10, 5)
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0], (5, 10));
+    }
+
+    #[test]
+    fn test_hash_band_zero_alloc_matches_reference() {
+        let values = [1u64, 42, 0xDEAD_BEEF_CAFE_BABE, u64::MAX, 0, 123456789];
+        let reference_bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let expected = hash_with_seed(&reference_bytes, 0);
+        let actual = hash_band_values(&values);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn test_lsh_star_linking_boilerplate_cluster() {
+        let mut index = LshIndex::with_threshold_and_capacity(128, 0.85, 2000);
+        let hasher = MinHasher::new(128);
+        let sig = hasher.signature_from_text("Boilerplate cookie policy repeated thousands of times");
+
+        // 2000 identical docs would create ~2,000,000 all-pairs, but only 1,999 star edges!
+        let n = 2000usize;
+        for i in 0..n {
+            index.insert(i as DocId, &sig);
+        }
+
+        let star_pairs = index.candidate_star_pairs();
+        assert_eq!(star_pairs.len(), n - 1);
+
+        let mut uf = index.cluster_candidates(n);
+        let clusters = uf.duplicate_clusters();
+        assert_eq!(clusters.len(), 1);
+        let members = clusters.values().next().unwrap();
+        assert_eq!(members.len(), n);
+    }
+
+    #[test]
+    fn test_lsh_verified_clustering_survives_false_positive_anchor() {
+        // Construct a synthetic bucket where doc 0 collides with docs 1..20 in band 0,
+        // even though doc 0 is completely dissimilar to docs 1..20 (which are identical).
+        let mut index = LshIndex::new(2, 2);
+        let fp_sig = MinHashSignature::new(vec![100, 200, 999, 888]);
+        let dup_sig = MinHashSignature::new(vec![100, 200, 111, 222]);
+
+        let mut sigs = Vec::with_capacity(20);
+        sigs.push(fp_sig);
+        for _ in 1..20 {
+            sigs.push(dup_sig.clone());
+        }
+
+        for (i, s) in sigs.iter().enumerate() {
+            index.insert(i as DocId, s);
+        }
+
+        let (mut uf, checks, merges) = index.cluster_with_verifier(sigs.len(), |a, b| {
+            MinHasher::similarity(&sigs[a as usize], &sigs[b as usize]) >= 0.85
+        });
+
+        let clusters = uf.duplicate_clusters();
+        assert_eq!(clusters.len(), 1);
+        let members = clusters.values().next().unwrap();
+        assert_eq!(members.len(), 19, "Docs 1..20 must cluster despite false-positive anchor 0");
+        assert!(!members.contains(&0));
+        // O(B) checks, not O(B^2)
+        assert!(checks <= 40, "Expected O(B) checks, got {checks}");
+        assert_eq!(merges, 18);
     }
 }

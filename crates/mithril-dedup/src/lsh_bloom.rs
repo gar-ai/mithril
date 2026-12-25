@@ -8,7 +8,6 @@
 
 use crate::minhash::MinHashSignature;
 use bloomfilter::Bloom;
-use mithril_core::hashing::hash_with_seed;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -187,10 +186,10 @@ impl LshBloomIndex {
         self.items_count
     }
 
-    /// Hash a band of signature values to a single u64.
+    /// Hash a band of signature values to a single u64 without heap allocation.
+    #[inline]
     fn hash_band(&self, values: &[u64]) -> u64 {
-        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        hash_with_seed(&bytes, 0)
+        crate::lsh::hash_band_values(values)
     }
 
     /// Insert a signature into the index.

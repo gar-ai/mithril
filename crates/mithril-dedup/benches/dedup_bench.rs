@@ -1,5 +1,9 @@
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use mithril_dedup::{lsh::LshIndex, minhash::MinHasher, Deduplicator};
+use mithril_dedup::{
+    lsh::LshIndex,
+    minhash::{MinHashStrategy, MinHasher},
+    Deduplicator,
+};
 
 fn generate_documents(count: usize) -> Vec<String> {
     (0..count)
@@ -61,6 +65,33 @@ fn bench_minhash(c: &mut Criterion) {
         b.iter(|| MinHasher::similarity(black_box(&sig1), black_box(&sig2)))
     });
 
+    // Benchmark longer document (500 words): SimdLinear vs OnePermutationDensified
+    let long_text: String = (0..500)
+        .map(|i| format!("token{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    group.bench_function("signature_128_long_500w_simd", |b| {
+        b.iter(|| hasher.signature_from_text(black_box(&long_text)))
+    });
+
+    let hasher_oph = MinHasher::new(128).with_strategy(MinHashStrategy::OnePermutationDensified);
+    group.bench_function("signature_128_long_500w_oph", |b| {
+        b.iter(|| hasher_oph.signature_from_text(black_box(&long_text)))
+    });
+
+    group.bench_function("signature_128_short_oph", |b| {
+        b.iter(|| hasher_oph.signature_from_text(black_box(text)))
+    });
+
+    let hasher_super = MinHasher::new(128).with_strategy(MinHashStrategy::SuperMinHash);
+    group.bench_function("signature_128_long_500w_super", |b| {
+        b.iter(|| hasher_super.signature_from_text(black_box(&long_text)))
+    });
+    group.bench_function("signature_128_short_super", |b| {
+        b.iter(|| hasher_super.signature_from_text(black_box(text)))
+    });
+
     group.finish();
 }
 
@@ -88,6 +119,23 @@ fn bench_lsh(c: &mut Criterion) {
     }
 
     group.bench_function("candidates_1000", |b| b.iter(|| lsh.candidates_vec()));
+
+    // Benchmark large boilerplate cluster (2000 identical documents): O(B) star-linking + UF
+    let boiler_sig =
+        hasher.signature_from_text("Standard boilerplate privacy policy repeated across crawl");
+    let mut boiler_lsh = LshIndex::with_threshold_and_capacity(128, 0.85, 2000);
+    let boiler_sigs = vec![boiler_sig; 2000];
+    for (i, sig) in boiler_sigs.iter().enumerate() {
+        boiler_lsh.insert(i as u64, sig);
+    }
+
+    group.bench_function("cluster_boilerplate_2000_star_uf", |b| {
+        b.iter(|| {
+            boiler_lsh.cluster_with_verifier(boiler_sigs.len(), |a, b| {
+                MinHasher::similarity(&boiler_sigs[a as usize], &boiler_sigs[b as usize]) >= 0.85
+            })
+        })
+    });
 
     group.finish();
 }

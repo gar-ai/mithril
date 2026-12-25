@@ -2,17 +2,139 @@
 //!
 //! MinHash is a locality-sensitive hashing technique that approximates
 //! the Jaccard similarity between sets.
+//!
+//! ## Optimizations
+//! - **Zero-allocation rolling word-hash shingling**: Streams `split_whitespace()` tokens
+//!   through a polynomial rolling hash over `Z / 2^64 Z` using a stack ring buffer,
+//!   eliminating per-shingle `String` allocations and intermediate `HashSet` construction
+//!   during `signature_from_text`.
+//! - **SIMD-friendly universal linear permutations** (`MinHashStrategy::SimdLinear`):
+//!   Computes `k` independent 2-universal permutations per shingle in tight vectorizable
+//!   loops instead of invoking `xxh3` `k` times per shingle.
+//! - **One-Permutation Hashing + Optimal Densification** (`MinHashStrategy::OnePermutationDensified`):
+//!   Hashes each shingle once in `O(|T| + k)` time and densifies empty bins via
+//!   Shrivastava (2017, arXiv:1703.04664), preserving unbiased Jaccard estimation.
 
-use mithril_core::hashing::hash_with_seed;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::collections::HashSet;
+use xxhash_rust::xxh3::xxh3_64;
 
 /// Default number of permutations for MinHash signatures.
 pub const DEFAULT_NUM_PERMUTATIONS: usize = 128;
 
 /// Default n-gram size for shingling.
 pub const DEFAULT_NGRAM_SIZE: usize = 5;
+
+/// Odd 64-bit golden-ratio base for polynomial rolling shingle hashing over `Z / 2^64 Z`.
+const ROLL_BASE: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// SplitMix64 finalizer for full 64-bit bit avalanche.
+#[inline(always)]
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Fast word hash for shingling: inline wyhash-style mix for short words (<= 16 bytes),
+/// falling back to `xxh3_64` for longer tokens.
+#[inline(always)]
+fn hash_word(bytes: &[u8]) -> u64 {
+    let len = bytes.len();
+    if len <= 8 {
+        let mut v = 0u64;
+        if len >= 4 {
+            let lo = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64;
+            let hi = u32::from_le_bytes([
+                bytes[len - 4],
+                bytes[len - 3],
+                bytes[len - 2],
+                bytes[len - 1],
+            ]) as u64;
+            v = lo | (hi << 32);
+        } else if len > 0 {
+            v = (bytes[0] as u64)
+                | ((bytes[len >> 1] as u64) << 8)
+                | ((bytes[len - 1] as u64) << 16);
+        }
+        mix64(v ^ (len as u64).wrapping_mul(ROLL_BASE))
+    } else if len <= 16 {
+        let lo = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let hi = u64::from_le_bytes([
+            bytes[len - 8],
+            bytes[len - 7],
+            bytes[len - 6],
+            bytes[len - 5],
+            bytes[len - 4],
+            bytes[len - 3],
+            bytes[len - 2],
+            bytes[len - 1],
+        ]);
+        mix64(lo.wrapping_mul(ROLL_BASE) ^ hi ^ (len as u64))
+    } else {
+        xxh3_64(bytes)
+    }
+}
+
+/// Call `f` with the raw byte slice of each whitespace-delimited word in `text`.
+///
+/// Uses a tight ASCII byte scanner for ASCII text (the overwhelming common case)
+/// and falls back seamlessly to `str::split_whitespace` if any non-ASCII byte is present.
+#[inline(always)]
+fn for_each_word_bytes<F: FnMut(&[u8])>(text: &str, mut f: F) {
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        let mut i = 0;
+        while i < len {
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let start = i;
+            while i < len && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i > start {
+                f(&bytes[start..i]);
+            }
+        }
+    } else {
+        for word in text.split_whitespace() {
+            f(word.as_bytes());
+        }
+    }
+}
+
+/// Fast division-free range reduction mapping a uniform `u64` to `0..n` (Lemire's method).
+#[inline(always)]
+fn fast_range(hash: u64, n: usize) -> usize {
+    (((hash as u128).wrapping_mul(n as u128)) >> 64) as usize
+}
+
+/// Algorithm used for MinHash signature computation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MinHashStrategy {
+    /// SIMD-friendly 2-universal linear permutations (`O(k * |T|)` with vector multiply-add).
+    ///
+    /// Preserves full `k`-permutation variance across both short and long documents.
+    #[default]
+    SimdLinear,
+    /// One-Permutation Hashing with Optimal Densification (Shrivastava 2017, arXiv:1703.04664).
+    ///
+    /// Runs in `O(|T| + k)` time per document, ideal for long documents (`|T| >= k`).
+    OnePermutationDensified,
+    /// SuperMinHash (Ertl 2017, arXiv:1706.05698).
+    ///
+    /// Uses lazy Fisher-Yates partial permutations with an exact early-exit upper bound
+    /// for `O(|T| + k log k)` runtime and strictly lower variance than classical MinHash
+    /// across both short and long documents.
+    SuperMinHash,
+}
 
 /// MinHash signature - a compact representation of a document's shingle set.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -43,15 +165,26 @@ impl MinHashSignature {
 
 /// MinHash signature generator.
 ///
-/// Uses multiple hash functions (simulated via seeds) to generate
-/// compact signatures that preserve Jaccard similarity.
+/// Generates compact signatures that preserve Jaccard similarity using
+/// zero-allocation rolling word-hash shingling and fast vectorized permutations
+/// (or One-Permutation Hashing with Optimal Densification).
 pub struct MinHasher {
     /// Number of hash permutations.
     num_permutations: usize,
-    /// Seeds for each hash permutation.
-    seeds: Vec<u64>,
+    /// 32-bit odd universal hash multipliers (SIMD-vectorized).
+    a: Vec<u32>,
+    /// 32-bit additive offsets (SIMD-vectorized).
+    b: Vec<u32>,
+    /// Seed for One-Permutation Hashing.
+    oph_seed: u64,
+    /// Seed for Optimal Densification probing.
+    densify_seed: u64,
     /// N-gram size for shingling.
     ngram_size: usize,
+    /// Precomputed `ROLL_BASE^ngram_size` mod `2^64` for O(1) rolling window updates.
+    roll_base_pow: u64,
+    /// Signature computation strategy.
+    strategy: MinHashStrategy,
 }
 
 impl MinHasher {
@@ -67,19 +200,35 @@ impl MinHasher {
     #[must_use]
     pub fn with_seed(num_permutations: usize, seed: u64) -> Self {
         let mut rng = StdRng::seed_from_u64(seed);
-        let seeds: Vec<u64> = (0..num_permutations).map(|_| rng.gen()).collect();
+        let a: Vec<u32> = (0..num_permutations).map(|_| rng.gen::<u32>() | 1).collect();
+        let b: Vec<u32> = (0..num_permutations).map(|_| rng.gen::<u32>()).collect();
+        let oph_seed = rng.gen();
+        let densify_seed = rng.gen();
 
         Self {
             num_permutations,
-            seeds,
+            a,
+            b,
+            oph_seed,
+            densify_seed,
             ngram_size: DEFAULT_NGRAM_SIZE,
+            roll_base_pow: ROLL_BASE.wrapping_pow(DEFAULT_NGRAM_SIZE as u32),
+            strategy: MinHashStrategy::default(),
         }
     }
 
     /// Set the n-gram size for shingling.
     #[must_use]
     pub fn with_ngram_size(mut self, ngram_size: usize) -> Self {
-        self.ngram_size = ngram_size;
+        self.ngram_size = ngram_size.max(1);
+        self.roll_base_pow = ROLL_BASE.wrapping_pow(self.ngram_size as u32);
+        self
+    }
+
+    /// Select the MinHash signature generation strategy.
+    #[must_use]
+    pub fn with_strategy(mut self, strategy: MinHashStrategy) -> Self {
+        self.strategy = strategy;
         self
     }
 
@@ -95,64 +244,468 @@ impl MinHasher {
         self.ngram_size
     }
 
+    /// Get the configured MinHash strategy.
+    #[must_use]
+    pub fn strategy(&self) -> MinHashStrategy {
+        self.strategy
+    }
+
+    /// Stream n-gram shingle hashes from `text` without allocating per-shingle strings.
+    ///
+    /// Uses a fixed stack ring buffer for `ngram_size <= 16` and an `O(1)` polynomial
+    /// rolling hash over `Z / 2^64 Z` per word.
+    #[inline]
+    pub fn for_each_shingle<F>(&self, text: &str, mut f: F)
+    where
+        F: FnMut(u64),
+    {
+        let n = self.ngram_size;
+        if n <= 1 {
+            for_each_word_bytes(text, |word| f(hash_word(word)));
+            return;
+        }
+
+        const STACK_RING_CAP: usize = 16;
+        let base_pow = self.roll_base_pow;
+
+        if n <= STACK_RING_CAP {
+            let mut ring = [0u64; STACK_RING_CAP];
+            let mut count = 0usize;
+            let mut head = 0usize;
+            let mut rolling = 0u64;
+
+            for_each_word_bytes(text, |word| {
+                let wh = hash_word(word);
+                if count < n {
+                    ring[count] = wh;
+                    rolling = rolling.wrapping_mul(ROLL_BASE).wrapping_add(wh);
+                    count += 1;
+                    if count == n {
+                        f(mix64(rolling));
+                    }
+                } else {
+                    let outgoing = ring[head];
+                    ring[head] = wh;
+                    head += 1;
+                    if head == n {
+                        head = 0;
+                    }
+                    rolling = rolling
+                        .wrapping_mul(ROLL_BASE)
+                        .wrapping_sub(outgoing.wrapping_mul(base_pow))
+                        .wrapping_add(wh);
+                    f(mix64(rolling));
+                }
+            });
+
+            if count > 0 && count < n {
+                f(mix64(
+                    rolling ^ (count as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9),
+                ));
+            }
+        } else {
+            let mut ring = vec![0u64; n];
+            let mut count = 0usize;
+            let mut head = 0usize;
+            let mut rolling = 0u64;
+
+            for_each_word_bytes(text, |word| {
+                let wh = hash_word(word);
+                if count < n {
+                    ring[count] = wh;
+                    rolling = rolling.wrapping_mul(ROLL_BASE).wrapping_add(wh);
+                    count += 1;
+                    if count == n {
+                        f(mix64(rolling));
+                    }
+                } else {
+                    let outgoing = ring[head];
+                    ring[head] = wh;
+                    head += 1;
+                    if head == n {
+                        head = 0;
+                    }
+                    rolling = rolling
+                        .wrapping_mul(ROLL_BASE)
+                        .wrapping_sub(outgoing.wrapping_mul(base_pow))
+                        .wrapping_add(wh);
+                    f(mix64(rolling));
+                }
+            });
+
+            if count > 0 && count < n {
+                f(mix64(
+                    rolling ^ (count as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9),
+                ));
+            }
+        }
+    }
+
+    /// Update SIMD-linear 32-bit minimum hash accumulator for a single token hash.
+    ///
+    /// Uses single multiply-add (`a[i] * x + b[i]`) with branchless `.min()`, allowing
+    /// LLVM to emit tight NEON (`mla.4s` + `umin.4s`) or AVX2 (`vpmulld` + `vpaddd` + `vpminud`) loops.
+    #[inline(always)]
+    fn update_linear(&self, min_hashes: &mut [u32], token: u64) {
+        let mixed = mix64(token);
+        let x = (mixed ^ (mixed >> 32)) as u32;
+
+        let mut mh_chunks = min_hashes.chunks_exact_mut(8);
+        let mut a_chunks = self.a.chunks_exact(8);
+        let mut b_chunks = self.b.chunks_exact(8);
+
+        for ((mh, a), b) in (&mut mh_chunks).zip(&mut a_chunks).zip(&mut b_chunks) {
+            for j in 0..8 {
+                let h = a[j].wrapping_mul(x).wrapping_add(b[j]);
+                mh[j] = mh[j].min(h);
+            }
+        }
+
+        let mh_rem = mh_chunks.into_remainder();
+        let a_rem = a_chunks.remainder();
+        let b_rem = b_chunks.remainder();
+        for j in 0..mh_rem.len() {
+            let h = a_rem[j].wrapping_mul(x).wrapping_add(b_rem[j]);
+            mh_rem[j] = mh_rem[j].min(h);
+        }
+    }
+
+    /// Update One-Permutation Hashing bins for a single token hash.
+    #[inline(always)]
+    fn update_oph(&self, bins: &mut [u64], token: u64) {
+        let k = bins.len();
+        if k == 0 {
+            return;
+        }
+        let h = mix64(token ^ self.oph_seed);
+        let bin = fast_range(h, k);
+        let mut val = mix64(h ^ 0xA076_1D64_78BD_642F);
+        if val == u64::MAX {
+            val = u64::MAX - 1;
+        }
+        if val < bins[bin] {
+            bins[bin] = val;
+        }
+    }
+
+    /// Optimal Densification for empty OPH bins (Shrivastava 2017, arXiv:1703.04664).
+    ///
+    /// Probes deterministic pseudo-random target bins until a non-empty bin is found,
+    /// reading strictly from the pre-densification snapshot to keep Jaccard estimation unbiased.
+    fn densify_oph(&self, bins: &mut [u64]) {
+        let k = bins.len();
+        if k == 0 || bins.iter().all(|&v| v != u64::MAX) {
+            return;
+        }
+
+        let orig = bins.to_vec();
+        for (j, slot) in bins.iter_mut().enumerate() {
+            if *slot != u64::MAX {
+                continue;
+            }
+            let j_mix = (j as u64).wrapping_mul(ROLL_BASE) ^ self.densify_seed;
+            let mut attempt = 1u64;
+            loop {
+                let probe = mix64(j_mix ^ attempt.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                let target = fast_range(probe, k);
+                if orig[target] != u64::MAX {
+                    *slot = orig[target];
+                    break;
+                }
+                attempt += 1;
+            }
+        }
+    }
+
+    /// Compute a SuperMinHash signature (Ertl 2017, arXiv:1706.05698) from an iterator of tokens.
+    ///
+    /// Uses stack-allocated workspace for `num_permutations <= 256` and an exact early-exit
+    /// bound `max_j` so long documents perform `O(1)` work per token once all slots are filled.
+    fn compute_super_minhash<I>(&self, iter: I) -> MinHashSignature
+    where
+        I: IntoIterator<Item = u64>,
+    {
+        let m = self.num_permutations;
+        if m == 0 {
+            return MinHashSignature::new(Vec::new());
+        }
+
+        const STACK_CAP: usize = 256;
+        let init_val = (m as u64) << 32;
+
+        if m <= STACK_CAP {
+            let mut h = [init_val; STACK_CAP];
+            let mut p = [0u32; STACK_CAP];
+            let mut q = [0u32; STACK_CAP];
+            let mut b = [0u32; STACK_CAP + 1];
+            b[m] = m as u32;
+            let mut max_j = m;
+            let mut token_idx = 0u32;
+            let mut has_any = false;
+
+            for token in iter {
+                has_any = true;
+                token_idx = token_idx.wrapping_add(1);
+                if token_idx == 0 {
+                    q[..m].fill(0);
+                    token_idx = 1;
+                }
+                let mut state = mix64(token ^ self.oph_seed);
+                let mut j = 0usize;
+                while j <= max_j && j < m {
+                    state = state.wrapping_add(ROLL_BASE);
+                    let rnd = mix64(state);
+                    let r = rnd as u32;
+                    let span = (m - j) as u64;
+                    let k_rand = j + (((rnd >> 32).wrapping_mul(span)) >> 32) as usize;
+
+                    let pj = if q[j] == token_idx { p[j] } else { j as u32 };
+                    let pk = if q[k_rand] == token_idx {
+                        p[k_rand]
+                    } else {
+                        k_rand as u32
+                    };
+                    p[k_rand] = pj;
+                    q[k_rand] = token_idx;
+
+                    let c = pk as usize;
+                    let cand = ((j as u64) << 32) | (r as u64);
+                    if cand < h[c] {
+                        let old_j = (h[c] >> 32) as usize;
+                        h[c] = cand;
+                        b[old_j] -= 1;
+                        b[j] += 1;
+                        while max_j > 0 && b[max_j] == 0 {
+                            max_j -= 1;
+                        }
+                    }
+                    j += 1;
+                }
+            }
+
+            if !has_any {
+                return MinHashSignature::new(vec![u64::MAX; m]);
+            }
+            MinHashSignature::new(h[..m].to_vec())
+        } else {
+            let mut h = vec![init_val; m];
+            let mut p = vec![0u32; m];
+            let mut q = vec![0u32; m];
+            let mut b = vec![0u32; m + 1];
+            b[m] = m as u32;
+            let mut max_j = m;
+            let mut token_idx = 0u32;
+            let mut has_any = false;
+
+            for token in iter {
+                has_any = true;
+                token_idx = token_idx.wrapping_add(1);
+                if token_idx == 0 {
+                    q.fill(0);
+                    token_idx = 1;
+                }
+                let mut state = mix64(token ^ self.oph_seed);
+                let mut j = 0usize;
+                while j <= max_j && j < m {
+                    state = state.wrapping_add(ROLL_BASE);
+                    let rnd = mix64(state);
+                    let r = rnd as u32;
+                    let span = (m - j) as u64;
+                    let k_rand = j + (((rnd >> 32).wrapping_mul(span)) >> 32) as usize;
+
+                    let pj = if q[j] == token_idx { p[j] } else { j as u32 };
+                    let pk = if q[k_rand] == token_idx {
+                        p[k_rand]
+                    } else {
+                        k_rand as u32
+                    };
+                    p[k_rand] = pj;
+                    q[k_rand] = token_idx;
+
+                    let c = pk as usize;
+                    let cand = ((j as u64) << 32) | (r as u64);
+                    if cand < h[c] {
+                        let old_j = (h[c] >> 32) as usize;
+                        h[c] = cand;
+                        b[old_j] -= 1;
+                        b[j] += 1;
+                        while max_j > 0 && b[max_j] == 0 {
+                            max_j -= 1;
+                        }
+                    }
+                    j += 1;
+                }
+            }
+
+            if !has_any {
+                return MinHashSignature::new(vec![u64::MAX; m]);
+            }
+            MinHashSignature::new(h)
+        }
+    }
+
+    /// Streaming SuperMinHash directly from text without intermediate allocation.
+    fn compute_super_minhash_from_text(&self, text: &str) -> MinHashSignature {
+        let m = self.num_permutations;
+        if m == 0 {
+            return MinHashSignature::new(Vec::new());
+        }
+
+        const STACK_CAP: usize = 256;
+        let init_val = (m as u64) << 32;
+
+        if m <= STACK_CAP {
+            let mut h = [init_val; STACK_CAP];
+            let mut p = [0u32; STACK_CAP];
+            let mut q = [0u32; STACK_CAP];
+            let mut b = [0u32; STACK_CAP + 1];
+            b[m] = m as u32;
+            let mut max_j = m;
+            let mut token_idx = 0u32;
+            let mut has_any = false;
+
+            self.for_each_shingle(text, |token| {
+                has_any = true;
+                token_idx = token_idx.wrapping_add(1);
+                if token_idx == 0 {
+                    q[..m].fill(0);
+                    token_idx = 1;
+                }
+                let mut state = mix64(token ^ self.oph_seed);
+                let mut j = 0usize;
+                while j <= max_j && j < m {
+                    state = state.wrapping_add(ROLL_BASE);
+                    let rnd = mix64(state);
+                    let r = rnd as u32;
+                    let span = (m - j) as u64;
+                    let k_rand = j + (((rnd >> 32).wrapping_mul(span)) >> 32) as usize;
+
+                    let pj = if q[j] == token_idx { p[j] } else { j as u32 };
+                    let pk = if q[k_rand] == token_idx {
+                        p[k_rand]
+                    } else {
+                        k_rand as u32
+                    };
+                    p[k_rand] = pj;
+                    q[k_rand] = token_idx;
+
+                    let c = pk as usize;
+                    let cand = ((j as u64) << 32) | (r as u64);
+                    if cand < h[c] {
+                        let old_j = (h[c] >> 32) as usize;
+                        h[c] = cand;
+                        b[old_j] -= 1;
+                        b[j] += 1;
+                        while max_j > 0 && b[max_j] == 0 {
+                            max_j -= 1;
+                        }
+                    }
+                    j += 1;
+                }
+            });
+
+            if !has_any {
+                return MinHashSignature::new(vec![u64::MAX; m]);
+            }
+            MinHashSignature::new(h[..m].to_vec())
+        } else {
+            let mut tokens = Vec::new();
+            self.for_each_shingle(text, |t| tokens.push(t));
+            self.compute_super_minhash(tokens)
+        }
+    }
+
     /// Generate a MinHash signature from a set of token hashes.
     ///
-    /// Each token hash is hashed with each seed, and the minimum
-    /// hash value is kept for each permutation.
+    /// Each token hash is mapped through `num_permutations` hash permutations
+    /// (or OPH + Optimal Densification / SuperMinHash), keeping the minimum hash per slot.
     #[must_use]
     pub fn signature(&self, tokens: &HashSet<u64>) -> MinHashSignature {
         if tokens.is_empty() {
             return MinHashSignature::new(vec![u64::MAX; self.num_permutations]);
         }
 
-        let mut min_hashes = vec![u64::MAX; self.num_permutations];
-
-        for &token in tokens {
-            let token_bytes = token.to_le_bytes();
-            for (i, &seed) in self.seeds.iter().enumerate() {
-                let hash = hash_with_seed(&token_bytes, seed);
-                min_hashes[i] = min_hashes[i].min(hash);
+        match self.strategy {
+            MinHashStrategy::SimdLinear => {
+                let mut min_hashes = vec![u32::MAX; self.num_permutations];
+                for &token in tokens {
+                    self.update_linear(&mut min_hashes, token);
+                }
+                let values = min_hashes.into_iter().map(u64::from).collect();
+                MinHashSignature::new(values)
             }
+            MinHashStrategy::OnePermutationDensified => {
+                let mut bins = vec![u64::MAX; self.num_permutations];
+                for &token in tokens {
+                    self.update_oph(&mut bins, token);
+                }
+                self.densify_oph(&mut bins);
+                MinHashSignature::new(bins)
+            }
+            MinHashStrategy::SuperMinHash => self.compute_super_minhash(tokens.iter().copied()),
         }
-
-        MinHashSignature::new(min_hashes)
     }
 
     /// Generate a MinHash signature directly from text.
     ///
-    /// This convenience method tokenizes the text into n-gram shingles
-    /// and computes the signature.
+    /// Streams rolling n-gram shingle hashes directly into the MinHash accumulator
+    /// without allocating per-shingle strings or an intermediate `HashSet` (valid
+    /// because `min` is idempotent over repeated shingles).
     #[must_use]
     pub fn signature_from_text(&self, text: &str) -> MinHashSignature {
-        let tokens = self.tokenize(text);
-        self.signature(&tokens)
+        let mut has_any = false;
+
+        match self.strategy {
+            MinHashStrategy::SimdLinear => {
+                // Stack buffer for common sizes (<= 256) avoids even a temporary Vec<u32> alloc.
+                if self.num_permutations <= 256 {
+                    let mut buf = [u32::MAX; 256];
+                    let slice = &mut buf[..self.num_permutations];
+                    self.for_each_shingle(text, |token| {
+                        has_any = true;
+                        self.update_linear(slice, token);
+                    });
+                    if !has_any {
+                        return MinHashSignature::new(vec![u64::MAX; self.num_permutations]);
+                    }
+                    let values = slice.iter().map(|&v| u64::from(v)).collect();
+                    MinHashSignature::new(values)
+                } else {
+                    let mut min_hashes = vec![u32::MAX; self.num_permutations];
+                    self.for_each_shingle(text, |token| {
+                        has_any = true;
+                        self.update_linear(&mut min_hashes, token);
+                    });
+                    if !has_any {
+                        return MinHashSignature::new(vec![u64::MAX; self.num_permutations]);
+                    }
+                    let values = min_hashes.into_iter().map(u64::from).collect();
+                    MinHashSignature::new(values)
+                }
+            }
+            MinHashStrategy::OnePermutationDensified => {
+                let mut bins = vec![u64::MAX; self.num_permutations];
+                self.for_each_shingle(text, |token| {
+                    has_any = true;
+                    self.update_oph(&mut bins, token);
+                });
+                if !has_any {
+                    return MinHashSignature::new(bins);
+                }
+                self.densify_oph(&mut bins);
+                MinHashSignature::new(bins)
+            }
+            MinHashStrategy::SuperMinHash => self.compute_super_minhash_from_text(text),
+        }
     }
 
     /// Tokenize text into n-gram shingle hashes.
     #[must_use]
     pub fn tokenize(&self, text: &str) -> HashSet<u64> {
-        // Normalize: lowercase and split on whitespace
-        let words: Vec<&str> = text.split_whitespace().collect();
-
-        if words.len() < self.ngram_size {
-            // If fewer words than ngram_size, use the whole text as one shingle
-            if words.is_empty() {
-                return HashSet::new();
-            }
-            let shingle = words.join(" ");
-            let hash = hash_with_seed(shingle.as_bytes(), 0);
-            let mut tokens = HashSet::new();
-            tokens.insert(hash);
-            return tokens;
-        }
-
         let mut tokens = HashSet::new();
-        for i in 0..=words.len() - self.ngram_size {
-            let shingle = words[i..i + self.ngram_size].join(" ");
-            let hash = hash_with_seed(shingle.as_bytes(), 0);
+        self.for_each_shingle(text, |hash| {
             tokens.insert(hash);
-        }
-
+        });
         tokens
     }
 
@@ -172,12 +725,17 @@ impl MinHasher {
             return 0.0;
         }
 
-        let matches = sig1
-            .values
-            .iter()
-            .zip(sig2.values.iter())
-            .filter(|(a, b)| a == b)
-            .count();
+        let mut matches = 0usize;
+        let mut c1 = sig1.values.chunks_exact(8);
+        let mut c2 = sig2.values.chunks_exact(8);
+        for (a, b) in (&mut c1).zip(&mut c2) {
+            for j in 0..8 {
+                matches += usize::from(a[j] == b[j]);
+            }
+        }
+        for (&a, &b) in c1.remainder().iter().zip(c2.remainder().iter()) {
+            matches += usize::from(a == b);
+        }
 
         matches as f64 / sig1.values.len() as f64
     }
@@ -335,5 +893,93 @@ mod tests {
         assert_eq!(sig.len(), 128);
         // Values should not all be u64::MAX since we have tokens
         assert!(!sig.values.iter().all(|&v| v == u64::MAX));
+    }
+
+    #[test]
+    fn test_streaming_matches_tokenized_signature() {
+        let text = "the quick brown fox jumps over the lazy dog the quick brown fox jumps";
+        for strategy in [
+            MinHashStrategy::SimdLinear,
+            MinHashStrategy::OnePermutationDensified,
+            MinHashStrategy::SuperMinHash,
+        ] {
+            let hasher = MinHasher::new(128).with_strategy(strategy);
+            let tokens = hasher.tokenize(text);
+            let sig_tokens = hasher.signature(&tokens);
+            let sig_stream = hasher.signature_from_text(text);
+            assert_eq!(
+                sig_tokens, sig_stream,
+                "Streaming signature must exactly match tokenized signature for {strategy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rolling_shingle_position_invariance() {
+        let hasher = MinHasher::new(128).with_ngram_size(5);
+        let t1 = hasher.tokenize("alpha beta gamma delta epsilon zeta");
+        let t2 = hasher.tokenize("prefix1 prefix2 alpha beta gamma delta epsilon");
+        // Both contain the exact 5-gram "alpha beta gamma delta epsilon"
+        let shared: Vec<_> = t1.intersection(&t2).collect();
+        assert_eq!(shared.len(), 1, "Rolling shingle hash must be position-invariant");
+    }
+
+    #[test]
+    fn test_large_ngram_heap_fallback() {
+        let hasher = MinHasher::new(64).with_ngram_size(20);
+        let words: Vec<String> = (0..30).map(|i| format!("w{i}")).collect();
+        let text = words.join(" ");
+        let tokens = hasher.tokenize(&text);
+        assert_eq!(tokens.len(), 11);
+        let sig1 = hasher.signature(&tokens);
+        let sig2 = hasher.signature_from_text(&text);
+        assert_eq!(sig1, sig2);
+    }
+
+    #[test]
+    fn test_jaccard_accuracy_both_strategies() {
+        // Verify unbiased Jaccard estimation across multiple overlap levels on 200-token sets.
+        let mut rng = StdRng::seed_from_u64(777);
+        for strategy in [
+            MinHashStrategy::SimdLinear,
+            MinHashStrategy::OnePermutationDensified,
+            MinHashStrategy::SuperMinHash,
+        ] {
+            let hasher = MinHasher::with_seed(128, 99).with_strategy(strategy);
+            let mut sq_err_sum = 0.0;
+            let mut trials = 0usize;
+
+            for &shared_count in &[0usize, 40, 100, 160, 190, 200] {
+                for _ in 0..25 {
+                    let unique_each = 200 - shared_count;
+                    let shared: Vec<u64> = (0..shared_count).map(|_| rng.gen()).collect();
+                    let mut s1: HashSet<u64> = shared.iter().copied().collect();
+                    let mut s2: HashSet<u64> = shared.iter().copied().collect();
+                    for _ in 0..unique_each {
+                        s1.insert(rng.gen());
+                        s2.insert(rng.gen());
+                    }
+
+                    let inter = s1.intersection(&s2).count() as f64;
+                    let union = s1.union(&s2).count() as f64;
+                    let exact = inter / union;
+
+                    let sig1 = hasher.signature(&s1);
+                    let sig2 = hasher.signature(&s2);
+                    let est = MinHasher::similarity(&sig1, &sig2);
+
+                    let err = est - exact;
+                    sq_err_sum += err * err;
+                    trials += 1;
+                }
+            }
+
+            let rmse = (sq_err_sum / trials as f64).sqrt();
+            // Theoretical RMSE for k=128 at J=0.5 is sqrt(0.25/128) ≈ 0.044.
+            assert!(
+                rmse < 0.06,
+                "{strategy:?} Jaccard RMSE too high: {rmse:.4} (expected < 0.06)"
+            );
+        }
     }
 }
