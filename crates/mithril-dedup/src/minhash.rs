@@ -370,30 +370,93 @@ impl MinHasher {
 
     /// Update SIMD-linear 32-bit minimum hash accumulator for a single token hash.
     ///
-    /// Uses single multiply-add (`a[i] * x + b[i]`) with branchless `.min()`, allowing
-    /// LLVM to emit tight NEON (`mla.4s` + `umin.4s`) or AVX2 (`vpmulld` + `vpaddd` + `vpminud`) loops.
+    /// Uses explicit 4x-unrolled ARM64 NEON (`vmlaq_u32` + `vminq_u32`, 16 permutations per step)
+    /// on `aarch64`, and a branchless auto-vectorizable `.min()` loop on other targets.
     #[inline(always)]
     fn update_linear(&self, min_hashes: &mut [u32], token: u64) {
         let mixed = mix64(token);
         let x = (mixed ^ (mixed >> 32)) as u32;
 
-        let mut mh_chunks = min_hashes.chunks_exact_mut(8);
-        let mut a_chunks = self.a.chunks_exact(8);
-        let mut b_chunks = self.b.chunks_exact(8);
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::{vdupq_n_u32, vld1q_u32, vminq_u32, vmlaq_u32, vst1q_u32};
+            let len = min_hashes.len();
+            debug_assert_eq!(self.a.len(), len);
+            debug_assert_eq!(self.b.len(), len);
+            let a_ptr = self.a.as_ptr();
+            let b_ptr = self.b.as_ptr();
+            let mh_ptr = min_hashes.as_mut_ptr();
+            let mut i = 0usize;
+            // SAFETY: Loop guards `i + 16 <= len` and `i + 4 <= len` ensure every 4-lane
+            // NEON load/store is strictly within bounds, and NEON is baseline on `aarch64`.
+            unsafe {
+                let vx = vdupq_n_u32(x);
+                while i + 16 <= len {
+                    let h0 = vmlaq_u32(vld1q_u32(b_ptr.add(i)), vld1q_u32(a_ptr.add(i)), vx);
+                    let h1 = vmlaq_u32(
+                        vld1q_u32(b_ptr.add(i + 4)),
+                        vld1q_u32(a_ptr.add(i + 4)),
+                        vx,
+                    );
+                    let h2 = vmlaq_u32(
+                        vld1q_u32(b_ptr.add(i + 8)),
+                        vld1q_u32(a_ptr.add(i + 8)),
+                        vx,
+                    );
+                    let h3 = vmlaq_u32(
+                        vld1q_u32(b_ptr.add(i + 12)),
+                        vld1q_u32(a_ptr.add(i + 12)),
+                        vx,
+                    );
 
-        for ((mh, a), b) in (&mut mh_chunks).zip(&mut a_chunks).zip(&mut b_chunks) {
-            for j in 0..8 {
-                let h = a[j].wrapping_mul(x).wrapping_add(b[j]);
-                mh[j] = mh[j].min(h);
+                    vst1q_u32(mh_ptr.add(i), vminq_u32(vld1q_u32(mh_ptr.add(i)), h0));
+                    vst1q_u32(
+                        mh_ptr.add(i + 4),
+                        vminq_u32(vld1q_u32(mh_ptr.add(i + 4)), h1),
+                    );
+                    vst1q_u32(
+                        mh_ptr.add(i + 8),
+                        vminq_u32(vld1q_u32(mh_ptr.add(i + 8)), h2),
+                    );
+                    vst1q_u32(
+                        mh_ptr.add(i + 12),
+                        vminq_u32(vld1q_u32(mh_ptr.add(i + 12)), h3),
+                    );
+                    i += 16;
+                }
+                while i + 4 <= len {
+                    let h = vmlaq_u32(vld1q_u32(b_ptr.add(i)), vld1q_u32(a_ptr.add(i)), vx);
+                    vst1q_u32(mh_ptr.add(i), vminq_u32(vld1q_u32(mh_ptr.add(i)), h));
+                    i += 4;
+                }
+            }
+            while i < len {
+                let h = self.a[i].wrapping_mul(x).wrapping_add(self.b[i]);
+                min_hashes[i] = min_hashes[i].min(h);
+                i += 1;
             }
         }
 
-        let mh_rem = mh_chunks.into_remainder();
-        let a_rem = a_chunks.remainder();
-        let b_rem = b_chunks.remainder();
-        for j in 0..mh_rem.len() {
-            let h = a_rem[j].wrapping_mul(x).wrapping_add(b_rem[j]);
-            mh_rem[j] = mh_rem[j].min(h);
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut mh_chunks = min_hashes.chunks_exact_mut(8);
+            let mut a_chunks = self.a.chunks_exact(8);
+            let mut b_chunks = self.b.chunks_exact(8);
+
+            for ((mh, a), b) in (&mut mh_chunks).zip(&mut a_chunks).zip(&mut b_chunks) {
+                for j in 0..8 {
+                    let h = a[j].wrapping_mul(x).wrapping_add(b[j]);
+                    mh[j] = mh[j].min(h);
+                }
+            }
+
+            let mh_rem = mh_chunks.into_remainder();
+            let a_rem = a_chunks.remainder();
+            let b_rem = b_chunks.remainder();
+            for j in 0..mh_rem.len() {
+                let h = a_rem[j].wrapping_mul(x).wrapping_add(b_rem[j]);
+                mh_rem[j] = mh_rem[j].min(h);
+            }
         }
     }
 
@@ -726,6 +789,76 @@ impl MinHasher {
         }
     }
 
+    /// Generate a 32-bit `SimdLinear` MinHash signature directly into `out` with zero heap
+    /// allocation (used by flat contiguous batch deduplication).
+    pub fn signature_u32_into(&self, text: &str, out: &mut [u32]) {
+        debug_assert_eq!(out.len(), self.num_permutations);
+        out.fill(u32::MAX);
+        self.for_each_shingle(text, |token| {
+            self.update_linear(out, token);
+        });
+    }
+
+    /// Estimate Jaccard similarity between two flat 32-bit MinHash slices using 16-lane NEON SIMD.
+    #[must_use]
+    pub fn similarity_u32(a: &[u32], b: &[u32]) -> f64 {
+        debug_assert_eq!(a.len(), b.len());
+        let len = a.len();
+        if len == 0 {
+            return 0.0;
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        let matches = {
+            use std::arch::aarch64::{
+                vaddq_u32, vaddvq_u32, vceqq_u32, vdupq_n_u32, vld1q_u32, vsubq_u32,
+            };
+            let p1 = a.as_ptr();
+            let p2 = b.as_ptr();
+            let mut i = 0usize;
+            // SAFETY: `i + 16 <= len` bounds every 4-lane `u32` NEON load.
+            // `vceqq_u32` returns `u32::MAX` (-1) on equal lanes so `vsubq_u32` adds +1.
+            unsafe {
+                let mut acc0 = vdupq_n_u32(0);
+                let mut acc1 = vdupq_n_u32(0);
+                let mut acc2 = vdupq_n_u32(0);
+                let mut acc3 = vdupq_n_u32(0);
+                while i + 16 <= len {
+                    acc0 = vsubq_u32(acc0, vceqq_u32(vld1q_u32(p1.add(i)), vld1q_u32(p2.add(i))));
+                    acc1 = vsubq_u32(
+                        acc1,
+                        vceqq_u32(vld1q_u32(p1.add(i + 4)), vld1q_u32(p2.add(i + 4))),
+                    );
+                    acc2 = vsubq_u32(
+                        acc2,
+                        vceqq_u32(vld1q_u32(p1.add(i + 8)), vld1q_u32(p2.add(i + 8))),
+                    );
+                    acc3 = vsubq_u32(
+                        acc3,
+                        vceqq_u32(vld1q_u32(p1.add(i + 12)), vld1q_u32(p2.add(i + 12))),
+                    );
+                    i += 16;
+                }
+                while i + 4 <= len {
+                    acc0 = vsubq_u32(acc0, vceqq_u32(vld1q_u32(p1.add(i)), vld1q_u32(p2.add(i))));
+                    i += 4;
+                }
+                let total_v = vaddq_u32(vaddq_u32(acc0, acc1), vaddq_u32(acc2, acc3));
+                let mut total = vaddvq_u32(total_v) as usize;
+                while i < len {
+                    total += usize::from(a[i] == b[i]);
+                    i += 1;
+                }
+                total
+            }
+        };
+
+        #[cfg(not(target_arch = "aarch64"))]
+        let matches = a.iter().zip(b.iter()).filter(|(x, y)| x == y).count();
+
+        matches as f64 / len as f64
+    }
+
     /// Tokenize text into n-gram shingle hashes (case-insensitive).
     #[must_use]
     pub fn tokenize(&self, text: &str) -> HashSet<u64> {
@@ -752,17 +885,63 @@ impl MinHasher {
             return 0.0;
         }
 
-        let mut matches = 0usize;
-        let mut c1 = sig1.values.chunks_exact(8);
-        let mut c2 = sig2.values.chunks_exact(8);
-        for (a, b) in (&mut c1).zip(&mut c2) {
-            for j in 0..8 {
-                matches += usize::from(a[j] == b[j]);
+        #[cfg(target_arch = "aarch64")]
+        let matches = {
+            use std::arch::aarch64::{
+                vaddq_u64, vceqq_u64, vdupq_n_u64, vgetq_lane_u64, vld1q_u64, vsubq_u64,
+            };
+            let len = sig1.values.len();
+            let p1 = sig1.values.as_ptr();
+            let p2 = sig2.values.as_ptr();
+            let mut i = 0usize;
+            // SAFETY: `i + 8 <= len` bounds every 2-lane `u64` NEON load. `vceqq_u64`
+            // produces `u64::MAX` (-1 mod 2^64) on equal lanes, so `vsubq_u64` adds +1.
+            unsafe {
+                let mut acc0 = vdupq_n_u64(0);
+                let mut acc1 = vdupq_n_u64(0);
+                let mut acc2 = vdupq_n_u64(0);
+                let mut acc3 = vdupq_n_u64(0);
+                while i + 8 <= len {
+                    acc0 = vsubq_u64(acc0, vceqq_u64(vld1q_u64(p1.add(i)), vld1q_u64(p2.add(i))));
+                    acc1 = vsubq_u64(
+                        acc1,
+                        vceqq_u64(vld1q_u64(p1.add(i + 2)), vld1q_u64(p2.add(i + 2))),
+                    );
+                    acc2 = vsubq_u64(
+                        acc2,
+                        vceqq_u64(vld1q_u64(p1.add(i + 4)), vld1q_u64(p2.add(i + 4))),
+                    );
+                    acc3 = vsubq_u64(
+                        acc3,
+                        vceqq_u64(vld1q_u64(p1.add(i + 6)), vld1q_u64(p2.add(i + 6))),
+                    );
+                    i += 8;
+                }
+                let sum = vaddq_u64(vaddq_u64(acc0, acc1), vaddq_u64(acc2, acc3));
+                let mut m = (vgetq_lane_u64::<0>(sum) + vgetq_lane_u64::<1>(sum)) as usize;
+                while i < len {
+                    m += usize::from(sig1.values[i] == sig2.values[i]);
+                    i += 1;
+                }
+                m
             }
-        }
-        for (&a, &b) in c1.remainder().iter().zip(c2.remainder().iter()) {
-            matches += usize::from(a == b);
-        }
+        };
+
+        #[cfg(not(target_arch = "aarch64"))]
+        let matches = {
+            let mut m = 0usize;
+            let mut c1 = sig1.values.chunks_exact(8);
+            let mut c2 = sig2.values.chunks_exact(8);
+            for (a, b) in (&mut c1).zip(&mut c2) {
+                for j in 0..8 {
+                    m += usize::from(a[j] == b[j]);
+                }
+            }
+            for (&a, &b) in c1.remainder().iter().zip(c2.remainder().iter()) {
+                m += usize::from(a == b);
+            }
+            m
+        };
 
         matches as f64 / sig1.values.len() as f64
     }

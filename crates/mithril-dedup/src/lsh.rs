@@ -466,6 +466,342 @@ impl LshIndex {
             band.clear();
         }
     }
+
+    /// Cache-resident parallel radix/sort-grouped LSH clustering directly over a batch
+    /// of MinHash signatures — completely bypassing `HashMap` probing and singleton allocations.
+    ///
+    /// For each band in parallel:
+    /// 1. Computes `(band_hash: u64, doc_idx: u32)` sequentially into a flat array.
+    /// 2. Groups equal band hashes via 1-pass 8-bit MSB radix scatter (`n >= 2048`) +
+    ///    L1-cache-resident unstable sort (or direct sort for small batches).
+    /// 3. Emits only collision runs (`len > 1`) into a flat arena (zero per-bucket `Vec` allocs).
+    /// 4. Merges runs into a [`UnionFind`] in `O(B)` per bucket with verified representatives.
+    ///
+    /// Returns `(union_find, candidate_checks, verified_merges)`.
+    pub fn cluster_signatures_radix<F>(
+        signatures: &[MinHashSignature],
+        num_permutations: usize,
+        threshold: f64,
+        verify_candidates: bool,
+        mut verify: F,
+    ) -> (UnionFind, usize, usize)
+    where
+        F: FnMut(usize, usize) -> bool,
+    {
+        let n = signatures.len();
+        if n <= 1 {
+            return (UnionFind::new(n), 0, 0);
+        }
+
+        let (num_bands, rows_per_band) = Self::optimize_params(num_permutations, threshold);
+        if rows_per_band == 0 {
+            return (UnionFind::new(n), 0, 0);
+        }
+
+        // Parallel per-band radix/sort collision extraction into flat arenas.
+        type BandArena = (Vec<u32>, Vec<(usize, usize)>);
+        let band_collisions: Vec<BandArena> = (0..num_bands)
+            .into_par_iter()
+            .map(|band| {
+                let start = band * rows_per_band;
+                let end = start + rows_per_band;
+
+                let mut entries: Vec<(u64, u32)> = Vec::with_capacity(n);
+                for (doc_idx, sig) in signatures.iter().enumerate() {
+                    let h = hash_band_values(&sig.values[start..end]);
+                    entries.push((h, doc_idx as u32));
+                }
+
+                // 1-pass 8-bit MSB radix scatter into 256 L1-cache-friendly buckets for large n
+                let sorted: Vec<(u64, u32)> = if n >= 2048 {
+                    let mut counts = [0usize; 256];
+                    for &(h, _) in &entries {
+                        counts[(h >> 56) as usize] += 1;
+                    }
+                    let mut offsets = [0usize; 256];
+                    let mut acc = 0usize;
+                    for b in 0..256 {
+                        offsets[b] = acc;
+                        acc += counts[b];
+                    }
+                    let mut write_pos = offsets;
+                    let mut buf = vec![(0u64, 0u32); n];
+                    for &(h, id) in &entries {
+                        let bucket = (h >> 56) as usize;
+                        buf[write_pos[bucket]] = (h, id);
+                        write_pos[bucket] += 1;
+                    }
+                    for b in 0..256 {
+                        let s = offsets[b];
+                        let e = s + counts[b];
+                        if e - s > 1 {
+                            buf[s..e].sort_unstable_by_key(|&(h, _)| h);
+                        }
+                    }
+                    buf
+                } else {
+                    entries.sort_unstable_by_key(|&(h, _)| h);
+                    entries
+                };
+
+                // Extract only collision runs (len > 1) into a compact flat arena
+                let mut arena = Vec::new();
+                let mut runs = Vec::new();
+                let mut i = 0usize;
+                while i < n {
+                    let h = sorted[i].0;
+                    let mut j = i + 1;
+                    while j < n && sorted[j].0 == h {
+                        j += 1;
+                    }
+                    if j - i > 1 {
+                        let r_start = arena.len();
+                        for &(_, id) in &sorted[i..j] {
+                            arena.push(id);
+                        }
+                        runs.push((r_start, arena.len()));
+                    }
+                    i = j;
+                }
+
+                (arena, runs)
+            })
+            .collect();
+
+        // Merge collision runs into UnionFind in O(B) per bucket
+        let mut uf = UnionFind::new(n);
+        let mut candidate_checks = 0usize;
+        let mut verified_merges = 0usize;
+
+        if verify_candidates {
+            let mut reps: Vec<usize> = Vec::with_capacity(MAX_BUCKET_REPS);
+            for (arena, runs) in &band_collisions {
+                for &(r_start, r_end) in runs {
+                    reps.clear();
+                    for &doc_u32 in &arena[r_start..r_end] {
+                        let d = doc_u32 as usize;
+                        let mut matched = false;
+                        for &rep in &reps {
+                            if uf.find(d) == uf.find(rep) {
+                                matched = true;
+                                break;
+                            }
+                            candidate_checks += 1;
+                            if verify(rep, d) {
+                                uf.union(rep, d);
+                                verified_merges += 1;
+                                matched = true;
+                                break;
+                            }
+                        }
+                        if !matched && reps.len() < MAX_BUCKET_REPS {
+                            reps.push(d);
+                        }
+                    }
+                }
+            }
+        } else {
+            for (arena, runs) in &band_collisions {
+                for &(r_start, r_end) in runs {
+                    let anchor = arena[r_start] as usize;
+                    for &doc_u32 in &arena[r_start + 1..r_end] {
+                        uf.union(anchor, doc_u32 as usize);
+                        candidate_checks += 1;
+                        verified_merges += 1;
+                    }
+                }
+            }
+        }
+
+        (uf, candidate_checks, verified_merges)
+    }
+
+    /// Ultra-fast packed-key radix/sort LSH clustering directly over a flat contiguous
+    /// `u32` signature matrix (`n * num_permutations` elements, zero per-doc heap allocations).
+    ///
+    /// Packs `(band_hash_40 << 24) | doc_idx` into a single 8-byte `u64` (halving L1/L2 cache
+    /// footprint vs `(u64, u32)`) for batches up to 16.7M documents, uses a fast inline
+    /// multiply-xor band hash, and verifies collisions with 16-lane NEON `similarity_u32`.
+    pub fn cluster_flat_u32_radix(
+        flat_sigs: &[u32],
+        num_permutations: usize,
+        threshold: f64,
+        verify_candidates: bool,
+    ) -> (UnionFind, usize, usize) {
+        if num_permutations == 0 {
+            return (UnionFind::new(0), 0, 0);
+        }
+        let n = flat_sigs.len() / num_permutations;
+        if n <= 1 {
+            return (UnionFind::new(n), 0, 0);
+        }
+
+        let (num_bands, rows_per_band) = Self::optimize_params(num_permutations, threshold);
+        if rows_per_band == 0 {
+            return (UnionFind::new(n), 0, 0);
+        }
+
+        const PACKED_DOC_MASK: u64 = 0x00FF_FFFF; // 24-bit doc_idx (up to 16.7M docs)
+        const PACKED_HASH_MASK: u64 = !PACKED_DOC_MASK; // 40-bit band hash
+        const MULT_A: u64 = 0x9E37_79B9_7F4A_7C15;
+        const MULT_B: u64 = 0xBF58_476D_1CE4_E5B9;
+
+        #[inline(always)]
+        fn hash_u32_band(slice: &[u32]) -> u64 {
+            let mut h = 0x517C_C1B7_2722_0A95u64 ^ (slice.len() as u64);
+            for &v in slice {
+                h = (h ^ (v as u64)).wrapping_mul(MULT_A);
+            }
+            h ^= h >> 30;
+            h = h.wrapping_mul(MULT_B);
+            h ^ (h >> 27)
+        }
+
+        type BandArena = (Vec<u32>, Vec<(usize, usize)>);
+        let band_collisions: Vec<BandArena> = (0..num_bands)
+            .into_par_iter()
+            .map(|band| {
+                let b_start = band * rows_per_band;
+                let b_end = b_start + rows_per_band;
+
+                if n <= PACKED_DOC_MASK as usize {
+                    // Single 8-byte u64 per doc: fits completely in L1/L2 cache!
+                    let mut entries: Vec<u64> = Vec::with_capacity(n);
+                    for doc_idx in 0..n {
+                        let base = doc_idx * num_permutations;
+                        let h = hash_u32_band(&flat_sigs[base + b_start..base + b_end]);
+                        entries.push((h & PACKED_HASH_MASK) | (doc_idx as u64));
+                    }
+
+                    let sorted: Vec<u64> = if n >= 16_384 {
+                        let mut counts = [0usize; 256];
+                        for &e in &entries {
+                            counts[(e >> 56) as usize] += 1;
+                        }
+                        let mut offsets = [0usize; 256];
+                        let mut acc = 0usize;
+                        for b in 0..256 {
+                            offsets[b] = acc;
+                            acc += counts[b];
+                        }
+                        let mut write_pos = offsets;
+                        let mut buf = vec![0u64; n];
+                        for &e in &entries {
+                            let bucket = (e >> 56) as usize;
+                            buf[write_pos[bucket]] = e;
+                            write_pos[bucket] += 1;
+                        }
+                        for b in 0..256 {
+                            let s = offsets[b];
+                            let e = s + counts[b];
+                            if e - s > 1 {
+                                buf[s..e].sort_unstable();
+                            }
+                        }
+                        buf
+                    } else {
+                        entries.sort_unstable();
+                        entries
+                    };
+
+                    let mut arena = Vec::new();
+                    let mut runs = Vec::new();
+                    let mut i = 0usize;
+                    while i < n {
+                        let h = sorted[i] & PACKED_HASH_MASK;
+                        let mut j = i + 1;
+                        while j < n && (sorted[j] & PACKED_HASH_MASK) == h {
+                            j += 1;
+                        }
+                        if j - i > 1 {
+                            let r_start = arena.len();
+                            for &entry in &sorted[i..j] {
+                                arena.push((entry & PACKED_DOC_MASK) as u32);
+                            }
+                            runs.push((r_start, arena.len()));
+                        }
+                        i = j;
+                    }
+                    (arena, runs)
+                } else {
+                    let mut entries: Vec<(u64, u32)> = Vec::with_capacity(n);
+                    for doc_idx in 0..n {
+                        let base = doc_idx * num_permutations;
+                        let h = hash_u32_band(&flat_sigs[base + b_start..base + b_end]);
+                        entries.push((h, doc_idx as u32));
+                    }
+                    entries.sort_unstable_by_key(|&(h, _)| h);
+                    let mut arena = Vec::new();
+                    let mut runs = Vec::new();
+                    let mut i = 0usize;
+                    while i < n {
+                        let h = entries[i].0;
+                        let mut j = i + 1;
+                        while j < n && entries[j].0 == h {
+                            j += 1;
+                        }
+                        if j - i > 1 {
+                            let r_start = arena.len();
+                            for &(_, id) in &entries[i..j] {
+                                arena.push(id);
+                            }
+                            runs.push((r_start, arena.len()));
+                        }
+                        i = j;
+                    }
+                    (arena, runs)
+                }
+            })
+            .collect();
+
+        let mut uf = UnionFind::new(n);
+        let mut candidate_checks = 0usize;
+        let mut verified_merges = 0usize;
+
+        if verify_candidates {
+            let mut reps: Vec<usize> = Vec::with_capacity(MAX_BUCKET_REPS);
+            for (arena, runs) in &band_collisions {
+                for &(r_start, r_end) in runs {
+                    reps.clear();
+                    for &doc_u32 in &arena[r_start..r_end] {
+                        let d = doc_u32 as usize;
+                        let mut matched = false;
+                        for &rep in &reps {
+                            if uf.find(d) == uf.find(rep) {
+                                matched = true;
+                                break;
+                            }
+                            candidate_checks += 1;
+                            let s_rep = &flat_sigs[rep * num_permutations..(rep + 1) * num_permutations];
+                            let s_d = &flat_sigs[d * num_permutations..(d + 1) * num_permutations];
+                            if crate::minhash::MinHasher::similarity_u32(s_rep, s_d) >= threshold {
+                                uf.union(rep, d);
+                                verified_merges += 1;
+                                matched = true;
+                                break;
+                            }
+                        }
+                        if !matched && reps.len() < MAX_BUCKET_REPS {
+                            reps.push(d);
+                        }
+                    }
+                }
+            }
+        } else {
+            for (arena, runs) in &band_collisions {
+                for &(r_start, r_end) in runs {
+                    let anchor = arena[r_start] as usize;
+                    for &doc_u32 in &arena[r_start + 1..r_end] {
+                        uf.union(anchor, doc_u32 as usize);
+                        candidate_checks += 1;
+                        verified_merges += 1;
+                    }
+                }
+            }
+        }
+
+        (uf, candidate_checks, verified_merges)
+    }
 }
 
 #[cfg(test)]
@@ -710,5 +1046,88 @@ mod tests {
         // O(B) checks, not O(B^2)
         assert!(checks <= 40, "Expected O(B) checks, got {checks}");
         assert_eq!(merges, 18);
+    }
+
+    #[test]
+    fn test_cluster_signatures_radix_parity_small_and_large() {
+        let hasher = MinHasher::new(128);
+        let threshold = 0.85;
+
+        // Test both small (direct sort, n < 2048) and large (8-bit MSB radix scatter, n >= 2048)
+        for &n in &[64usize, 2500usize] {
+            let mut sigs = Vec::with_capacity(n);
+            let boilerplate = hasher.signature_from_text(
+                "Cookie notice privacy policy terms of service copyright all rights reserved",
+            );
+            let dup_a = hasher.signature_from_text(
+                "Machine learning models benefit significantly from large scale training data deduplication",
+            );
+            let dup_b = hasher.signature_from_text(
+                "Machine learning models benefit significantly from large scale training data deduplication today",
+            );
+
+            for i in 0..n {
+                if i < 20 {
+                    sigs.push(boilerplate.clone());
+                } else if i == 20 || i == 21 {
+                    sigs.push(dup_a.clone());
+                } else if i == 22 {
+                    sigs.push(dup_b.clone());
+                } else {
+                    let unique = format!(
+                        "Unique document identifier {i} discussing topic alpha_{} beta_{} gamma_{}",
+                        i * 7,
+                        i * 13,
+                        i * 29
+                    );
+                    sigs.push(hasher.signature_from_text(&unique));
+                }
+            }
+
+            // Reference HashMap-based LshIndex
+            let mut ref_index = LshIndex::with_threshold_and_capacity(128, threshold, n);
+            for (i, sig) in sigs.iter().enumerate() {
+                ref_index.insert(i as DocId, sig);
+            }
+            let (mut ref_uf, _, _) = ref_index.cluster_with_verifier(n, |a, b| {
+                MinHasher::similarity(&sigs[a as usize], &sigs[b as usize]) >= threshold
+            });
+
+            // Radix/sort-grouped LSH clustering
+            let (mut radix_uf, _, _) =
+                LshIndex::cluster_signatures_radix(&sigs, 128, threshold, true, |a, b| {
+                    MinHasher::similarity(&sigs[a], &sigs[b]) >= threshold
+                });
+
+            let mut ref_sets: Vec<Vec<usize>> = ref_uf
+                .duplicate_clusters()
+                .into_values()
+                .map(|mut v| {
+                    v.sort_unstable();
+                    v
+                })
+                .collect();
+            ref_sets.sort();
+
+            let mut radix_sets: Vec<Vec<usize>> = radix_uf
+                .duplicate_clusters()
+                .into_values()
+                .map(|mut v| {
+                    v.sort_unstable();
+                    v
+                })
+                .collect();
+            radix_sets.sort();
+
+            assert_eq!(
+                radix_sets, ref_sets,
+                "Radix-grouped LSH clusters must match HashMap LshIndex for n={n}"
+            );
+            // Boilerplate cluster of 20 docs must be detected
+            assert!(
+                radix_sets.iter().any(|c| c.len() == 20 && c[0] == 0 && c[19] == 19),
+                "Expected 20-doc boilerplate cluster for n={n}"
+            );
+        }
     }
 }

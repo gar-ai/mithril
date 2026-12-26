@@ -192,85 +192,86 @@ impl Deduplicator {
     pub fn deduplicate_texts(&self, texts: &[&str]) -> DedupResult {
         let start = std::time::Instant::now();
 
-        // Generate signatures in parallel
-        let signatures: Vec<MinHashSignature> = texts
-            .par_iter()
-            .map(|text| self.hasher.signature_from_text(text))
-            .collect();
+        // Generate signatures and run cache-resident radix-grouped LSH clustering
+        let threshold = self.config.threshold;
+        let k = self.config.num_permutations;
+        let (mut uf, candidate_count, verified_count) =
+            if self.config.strategy == MinHashStrategy::SimdLinear && k > 0 && !texts.is_empty() {
+                // Single contiguous flat u32 matrix (zero per-doc heap allocations, 2x smaller L2 footprint)
+                let mut flat_sigs = vec![0u32; texts.len() * k];
+                flat_sigs
+                    .par_chunks_exact_mut(k)
+                    .zip(texts.par_iter())
+                    .for_each(|(slot, text)| {
+                        self.hasher.signature_u32_into(text, slot);
+                    });
 
-        // Build LSH index in parallel across bands with pre-allocated band maps
-        let mut lsh = LshIndex::with_threshold_and_capacity(
-            self.config.num_permutations,
-            self.config.threshold,
-            texts.len(),
-        );
-        lsh.insert_batch_par(&signatures);
+                LshIndex::cluster_flat_u32_radix(
+                    &flat_sigs,
+                    k,
+                    threshold,
+                    self.config.verify_candidates,
+                )
+            } else {
+                let signatures: Vec<MinHashSignature> = texts
+                    .par_iter()
+                    .map(|text| self.hasher.signature_from_text(text))
+                    .collect();
 
-        // Cluster candidates in O(B) per bucket via star-linking / verified representatives
-        let (mut uf, candidate_count, verified_count) = if self.config.verify_candidates {
-            let threshold = self.config.threshold;
-            lsh.cluster_with_verifier(texts.len(), |id1, id2| {
-                MinHasher::similarity(&signatures[id1 as usize], &signatures[id2 as usize])
-                    >= threshold
-            })
-        } else {
-            let uf = lsh.cluster_candidates(texts.len());
-            let star_edges: usize = lsh.collision_buckets().map(|b| b.len() - 1).sum();
-            (uf, star_edges, star_edges)
-        };
+                LshIndex::cluster_signatures_radix(
+                    &signatures,
+                    k,
+                    threshold,
+                    self.config.verify_candidates,
+                    |i, j| MinHasher::similarity(&signatures[i], &signatures[j]) >= threshold,
+                )
+            };
 
-        // Extract clusters
+        // Extract duplicate clusters (zero singleton allocations; members are already ascending)
         let clusters = uf.duplicate_clusters();
+        let cluster_count = clusters.len();
 
         // Determine which documents to keep and remove
         let mut keep_indices = Vec::with_capacity(texts.len());
         let mut remove_indices = Vec::new();
-        let mut cluster_map: HashMap<usize, Vec<usize>> = HashMap::with_capacity(clusters.len());
+        let mut cluster_map: HashMap<usize, Vec<usize>> = HashMap::with_capacity(cluster_count);
 
-        // First, handle clustered documents
-        let mut in_cluster = vec![false; texts.len()];
-        for members in clusters.values() {
-            for &m in members {
-                in_cluster[m] = true;
+        let mut is_removed = vec![false; texts.len()];
+        for (_, mut members) in clusters {
+            let representative = members[0];
+            let duplicates = members.split_off(1);
+            for &dup in &duplicates {
+                is_removed[dup] = true;
             }
-            // Keep the representative (first member when sorted)
-            let mut sorted_members = members.clone();
-            sorted_members.sort_unstable();
-            let representative = sorted_members[0];
-            keep_indices.push(representative);
-
-            // Mark others as duplicates
-            let duplicates: Vec<usize> = sorted_members[1..].to_vec();
-            remove_indices.extend(duplicates.iter().copied());
+            remove_indices.extend_from_slice(&duplicates);
             cluster_map.insert(representative, duplicates);
         }
 
-        // Add non-clustered documents to keep list
-        for (i, &clustered) in in_cluster.iter().enumerate() {
-            if !clustered {
+        for (i, &removed) in is_removed.iter().enumerate() {
+            if !removed {
                 keep_indices.push(i);
             }
         }
 
-        keep_indices.sort_unstable();
         remove_indices.sort_unstable();
+        let duplicate_count = remove_indices.len();
 
         let elapsed = start.elapsed().as_secs_f64();
 
         DedupResult {
             keep_indices,
-            remove_indices: remove_indices.clone(),
+            remove_indices,
             clusters: cluster_map,
             stats: DedupStats {
                 total_documents: texts.len(),
-                unique_documents: texts.len() - remove_indices.len(),
-                duplicate_count: remove_indices.len(),
+                unique_documents: texts.len() - duplicate_count,
+                duplicate_count,
                 duplicate_ratio: if texts.is_empty() {
                     0.0
                 } else {
-                    remove_indices.len() as f64 / texts.len() as f64
+                    duplicate_count as f64 / texts.len() as f64
                 },
-                cluster_count: clusters.len(),
+                cluster_count,
                 candidate_pairs: candidate_count,
                 verified_pairs: verified_count,
                 processing_time_secs: elapsed,

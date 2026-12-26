@@ -84,12 +84,20 @@ impl UnionFind {
     }
 
     /// Get clusters with more than one element (actual duplicate groups).
+    ///
+    /// Skips untouched singletons (`parent[i] == i && rank[i] == 0`) in O(1) without
+    /// allocating `HashMap` entries or `Vec`s for unique documents.
     #[must_use]
     pub fn duplicate_clusters(&mut self) -> HashMap<usize, Vec<usize>> {
-        self.clusters()
-            .into_iter()
-            .filter(|(_, members)| members.len() > 1)
-            .collect()
+        let mut clusters: HashMap<usize, Vec<usize>> = HashMap::new();
+        for i in 0..self.parent.len() {
+            if self.parent[i] == i && self.rank[i] == 0 {
+                continue;
+            }
+            let root = self.find(i);
+            clusters.entry(root).or_default().push(i);
+        }
+        clusters
     }
 
     /// Get the number of distinct sets.

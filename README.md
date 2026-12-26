@@ -12,9 +12,9 @@ Training large models produces enormous checkpoints every N steps. Mithril explo
 
 ## Key Features
 
-- **Checkpoint compression** -- ZipNN-style exponent-aligned bit rotation (`rotate_left(1)`), parallel striped per-plane zstd, and Shannon-entropy mantissa bypass achieving **1.99 GiB/s** standalone BF16 compression and **3.69 GiB/s** decompression
-- **Training-aware delta encoding** -- Order-preserving IEEE-754 ULP ZigZag deltas + adaptive 2-step ULPack momentum trajectory prediction for dense AdamW updates (**3.91x** on dense BF16 at **1.83 GiB/s**, **1.78x** on momentum-correlated FP32), plus 141x on sparse updates
-- **Dataset deduplication** -- Zero-alloc rolling shingling, SIMD universal MinHash / One-Permutation Hashing + Optimal Densification / SuperMinHash, and $O(B)$ boilerplate-safe LSH clustering at **1.6M–1.9M docs/sec**
+- **Checkpoint compression** -- ZipNN-style exponent-aligned bit rotation (`rotate_left(1)`), pure-Rust branchless 4-way interleaved 12-bit rANS (`arXiv:2201.02514`), and Shannon-entropy mantissa bypass achieving **1.52x @ 1.45 GiB/s** standalone BF16 compression (**8.0x faster** than legacy zstd)
+- **Training-aware delta encoding** -- Exponent-conditioned variable-$k$ Rice-Split + 4-way rANS over order-preserving IEEE-754 ULP ZigZag deltas + adaptive 2-step ULPack momentum trajectory prediction (`arXiv:2610.14184`): **5.01x** on dense 100%-updated AdamW BF16 (**37% smaller than XOR**), **2.79x** on dense FP16, **1.95x @ 1.45 GiB/s** on 2-step momentum FP32, plus 141x on sparse updates
+- **Dataset deduplication** -- Zero-alloc rolling shingling, ARM64 NEON SIMD universal MinHash (**681 ns** / 128 perms) / One-Permutation Hashing + Optimal Densification / SuperMinHash, flat contiguous `u32` signature matrices, and packed 8-byte `u64` radix-grouped $O(B)$ LSH clustering at **2.25M–3.02M docs/sec**
 - **torch.compile caching** -- Manages TorchInductor and Triton compilation caches with content-addressable storage and LRU eviction
 - **Lossless guarantees** -- Every roundtrip is verified byte-for-byte identical
 - **Python bindings** -- Full API exposed via PyO3 with `maturin develop`
@@ -25,15 +25,16 @@ All measurements on Apple Silicon, zstd level 3.
 
 ### Checkpoint Compression & Dense AdamW Deltas (20 MB Tensors, 100% Updated)
 
-| Workload | Legacy / Raw XOR | Mithril SOTA (`MDF1`) | Gain |
+| Workload | Legacy / Raw XOR | Mithril SOTA (`MDF1` v2 / `MDF2` v2) | Gain |
 |---|---|---|---|
-| Standalone BF16 (`ExpAligned` + entropy bypass) | 1.40x @ 243 MiB/s | **1.47x @ 1.99 GiB/s** | **8.4x faster, 4.8% smaller** |
-| Dense AdamW BF16 delta (`OrderedZigZag` + bypass) | 3.15x @ 223 MiB/s | **3.91x @ 1.83 GiB/s** | **8.4x faster, 19.4% smaller** |
-| Dense AdamW BF16 decompress | — | **3.69 GiB/s** | 100% bit-exact |
-| Dense AdamW FP16 delta (`OrderedZigZag` + bypass) | 1.98x | **2.25x** | **12.0% smaller** |
-| Dense AdamW FP32 delta (`OrderedZigZag` + bypass) | 1.58x @ 344 MiB/s | **1.65x @ 2.09 GiB/s** | **6.2x faster, 4.5% smaller** |
-| 2-step AdamW Momentum FP32 (`ULPack` trajectory) | 1.53x (XOR) / 1.60x (1-step) | **1.78x @ 1.38 GiB/s** | **14.5% smaller than XOR** |
-| Sparse 0.5% BF16 delta (33M params / 66 MB) | 904 MiB/s | **1.65 GiB/s** | **1.87x faster** |
+| Standalone BF16 (`ExpAligned` + 4-way rANS + bypass) | 1.40x @ 184 MiB/s | **1.52x @ 1.45 GiB/s** | **8.0x faster, 7.9% smaller** |
+| Standalone FP32 (`ExpAligned` + 4-way rANS + bypass) | 1.17x | **1.21x** | **3.2% smaller** |
+| Dense AdamW BF16 delta (`ExpRice` + 4-way rANS) | 3.15x @ 197 MiB/s | **5.01x @ 1.09 GiB/s** | **5.7x faster, 37.0% smaller** |
+| Dense AdamW BF16 decompress | — | **1.23 GiB/s** | 100% bit-exact |
+| Dense AdamW FP16 delta (`ExpRice` + 4-way rANS) | 1.98x | **2.79x** | **29.0% smaller** |
+| Dense AdamW FP32 delta (`ExpRice` + 4-way rANS) | 1.58x @ 274 MiB/s | **1.80x @ 1.47 GiB/s** | **5.5x faster, 12.1% smaller** |
+| 2-step AdamW Momentum FP32 (`ULPack` + `ExpRice` + rANS) | 1.53x (XOR) / 1.71x (1-step) | **1.95x @ 1.45 GiB/s** | **21.7% smaller than XOR** |
+| Sparse 0.5% BF16 delta (33M params / 66 MB) | 904 MiB/s | **1.54 GiB/s** | **1.74x faster** |
 
 ### Hero Demo -- 256 MB bf16 Synthetic Model (10 Training Steps)
 
@@ -58,11 +59,12 @@ Delta steps achieve **99.3% storage savings**. All roundtrips byte-for-byte iden
 
 | Benchmark | Baseline | Optimized | Speedup |
 |---|---|---|---|
-| `minhash/signature_128` (23w, `SimdLinear` / `OPH+OD`) | 5.47 µs | **1.46 µs / 1.01 µs** | **3.76x / 5.40x** |
-| `minhash/signature_128_long_500w` (`SimdLinear` / `SuperMinHash` / `OPH+OD`) | — | **35.6 µs / 22.6 µs / 9.8 µs** | **$O(|T| + k)$** |
-| `lsh/insert_1000` | 1.00 ms | **287.6 µs** | **3.48x** |
-| `dedup_pipeline/10000` (30% duplicates) | 411K docs/sec | **1.61M docs/sec** | **3.92x** |
-| `throughput/10k_docs` | 337K docs/sec | **1.90M docs/sec** | **5.64x** |
+| `minhash/signature_128` (23w, NEON `SimdLinear`) | 5.47 µs | **681 ns** | **8.03x** |
+| `minhash/signature_256` (23w, NEON `SimdLinear`) | 9.55 µs | **1.15 µs** | **8.30x** |
+| `minhash/signature_128_long_500w` (NEON `SimdLinear` / `OPH+OD`) | — | **17.6 µs / 15.1 µs** | **2.02x NEON / $O(|T| + k)$** |
+| `dedup_pipeline/1000` (30% duplicates) | 594K docs/sec | **2.01M docs/sec** | **3.39x** |
+| `dedup_pipeline/10000` (30% duplicates) | 411K docs/sec | **2.25M docs/sec** | **5.48x** |
+| `throughput/10k_docs` (flat `u32` + packed radix LSH) | 337K docs/sec | **3.02M docs/sec** | **8.95x** |
 
 ## Quick Start
 
