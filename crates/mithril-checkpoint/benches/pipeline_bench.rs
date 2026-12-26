@@ -302,9 +302,10 @@ fn bench_dense_adamw_deltas(c: &mut Criterion) {
         );
     }
 
-    // Standalone ZipNN exponent-aligned comparison on 20MB BF16 & FP32
+    // Standalone ZipNN exponent-aligned comparison on 20MB BF16, FP16 & FP32
     for (label, dtype, data) in [
         ("bf16_20MB", DType::BFloat16, &bf16_curr),
+        ("fp16_20MB", DType::Float16, &fp16_curr),
         ("fp32_20MB", DType::Float32, &fp32_curr),
     ] {
         let std_c = compressor.compress(data, dtype).unwrap();

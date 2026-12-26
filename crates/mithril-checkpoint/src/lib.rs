@@ -50,6 +50,7 @@ pub mod onnx;
 pub mod orbax;
 pub mod pipeline;
 pub mod quantize;
+pub mod rans;
 pub mod streaming;
 
 // Re-export main types
