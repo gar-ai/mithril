@@ -60,7 +60,11 @@ use mithril_core::error::MithrilError;
 use mithril_core::types::DType;
 use mithril_core::Result;
 
-use crate::bytegroup::{byte_group_bf16, byte_group_fp32, byte_ungroup_bf16, byte_ungroup_fp32};
+use crate::bytegroup::{
+    byte_group_bf16, byte_group_bf16_exponent_aligned, byte_group_fp32,
+    byte_group_fp32_exponent_aligned, byte_ungroup_bf16, byte_ungroup_bf16_exponent_aligned,
+    byte_ungroup_fp32, byte_ungroup_fp32_exponent_aligned,
+};
 use crate::pipeline::CompressionConfig;
 
 /// Default block size for streaming compression (1 MB).
@@ -92,6 +96,9 @@ const HEADER_SIZE: usize = 11;
 /// Flag bit: byte grouping was enabled during compression.
 const FLAG_BYTE_GROUPING: u8 = 0x01;
 
+/// Flag bit: ZipNN-style exponent-aligned bit rotation was applied before byte grouping.
+const FLAG_EXPONENT_ALIGNED: u8 = 0x02;
+
 // ---------------------------------------------------------------------------
 // StreamingCompressor
 // ---------------------------------------------------------------------------
@@ -106,6 +113,7 @@ const FLAG_BYTE_GROUPING: u8 = 0x01;
 pub struct StreamingCompressor {
     config: CompressionConfig,
     block_size: usize,
+    exponent_aligned: bool,
 }
 
 impl StreamingCompressor {
@@ -117,6 +125,7 @@ impl StreamingCompressor {
         Self {
             config,
             block_size: DEFAULT_BLOCK_SIZE,
+            exponent_aligned: false,
         }
     }
 
@@ -132,7 +141,19 @@ impl StreamingCompressor {
     #[must_use]
     pub fn with_block_size(config: CompressionConfig, block_size: usize) -> Self {
         assert!(block_size > 0, "Block size must be positive");
-        Self { config, block_size }
+        Self {
+            config,
+            block_size,
+            exponent_aligned: false,
+        }
+    }
+
+    /// Enable ZipNN-style exponent-aligned bit-rotation (`rotate_left(1)`) per block
+    /// for BF16/FP16/FP32 streams.
+    #[must_use]
+    pub fn with_exponent_aligned(mut self, enabled: bool) -> Self {
+        self.exponent_aligned = enabled;
+        self
     }
 
     /// Begin a new streaming compression session.
@@ -146,7 +167,7 @@ impl StreamingCompressor {
     ///   determines the byte-grouping strategy (bf16/fp16 get 2-byte grouping,
     ///   fp32 gets 4-byte grouping, everything else passes through).
     pub fn begin(&mut self, dtype: DType) -> StreamingWriter<'_> {
-        StreamingWriter::new(&self.config, self.block_size, dtype)
+        StreamingWriter::new(&self.config, self.block_size, dtype, self.exponent_aligned)
     }
 
     /// Get the current configuration.
@@ -194,6 +215,7 @@ impl StreamingCompressor {
 
         let flags = data[6];
         let byte_grouping = (flags & FLAG_BYTE_GROUPING) != 0;
+        let exponent_aligned = (flags & FLAG_EXPONENT_ALIGNED) != 0;
 
         let block_size = u32::from_le_bytes([data[7], data[8], data[9], data[10]]) as usize;
         let compressed_payload = &data[HEADER_SIZE..];
@@ -219,7 +241,7 @@ impl StreamingCompressor {
             let chunk_len = remaining.min(effective_block);
             let block = &grouped_bytes[offset..offset + chunk_len];
 
-            let ungrouped = ungroup_block(block, dtype);
+            let ungrouped = ungroup_block(block, dtype, exponent_aligned);
             output.extend_from_slice(&ungrouped);
 
             offset += chunk_len;
@@ -265,11 +287,18 @@ pub struct StreamingWriter<'a> {
     encoder: zstd::Encoder<'static, Vec<u8>>,
     /// Whether the header has been written to the encoder yet.
     header_written: bool,
+    /// Whether ZipNN-style exponent-aligned bit rotation is enabled.
+    exponent_aligned: bool,
 }
 
 impl<'a> StreamingWriter<'a> {
     /// Create a new streaming writer.
-    fn new(config: &'a CompressionConfig, block_size: usize, dtype: DType) -> Self {
+    fn new(
+        config: &'a CompressionConfig,
+        block_size: usize,
+        dtype: DType,
+        exponent_aligned: bool,
+    ) -> Self {
         let element_size = dtype_element_size(dtype);
         let effective_block_size = align_block_size(block_size, element_size);
 
@@ -287,6 +316,7 @@ impl<'a> StreamingWriter<'a> {
             total_written: 0,
             encoder,
             header_written: false,
+            exponent_aligned,
         }
     }
 
@@ -343,11 +373,14 @@ impl<'a> StreamingWriter<'a> {
             .map_err(|e| MithrilError::Compression(e.to_string()))?;
 
         // Build the final output: header + compressed payload.
-        let flags = if self.config.byte_grouping {
+        let mut flags = if self.config.byte_grouping {
             FLAG_BYTE_GROUPING
         } else {
             0
         };
+        if self.config.byte_grouping && self.exponent_aligned {
+            flags |= FLAG_EXPONENT_ALIGNED;
+        }
 
         let mut output = Vec::with_capacity(HEADER_SIZE + compressed_payload.len());
         output.extend_from_slice(STREAMING_MAGIC);
@@ -373,7 +406,7 @@ impl<'a> StreamingWriter<'a> {
         self.buffer = Vec::with_capacity(self.effective_block_size);
 
         let grouped = if self.config.byte_grouping {
-            group_block(&block, self.dtype)
+            group_block(&block, self.dtype, self.exponent_aligned)
         } else {
             block
         };
@@ -423,26 +456,34 @@ fn align_block_size(block_size: usize, element_size: usize) -> usize {
 }
 
 /// Byte-group a block according to the given dtype.
-fn group_block(data: &[u8], dtype: DType) -> Vec<u8> {
+fn group_block(data: &[u8], dtype: DType, exponent_aligned: bool) -> Vec<u8> {
     match dtype {
         DType::BFloat16 | DType::Float16 => {
-            if data.len() % 2 == 0 {
-                byte_group_bf16(data)
+            let group_fn = if exponent_aligned {
+                byte_group_bf16_exponent_aligned
             } else {
-                // Partial element at the end -- group what we can,
-                // append the leftover byte.
+                byte_group_bf16
+            };
+            if data.len() % 2 == 0 {
+                group_fn(data)
+            } else {
                 let aligned = (data.len() / 2) * 2;
-                let mut grouped = byte_group_bf16(&data[..aligned]);
+                let mut grouped = group_fn(&data[..aligned]);
                 grouped.extend_from_slice(&data[aligned..]);
                 grouped
             }
         }
         DType::Float32 => {
+            let group_fn = if exponent_aligned {
+                byte_group_fp32_exponent_aligned
+            } else {
+                byte_group_fp32
+            };
             if data.len() % 4 == 0 {
-                byte_group_fp32(data)
+                group_fn(data)
             } else {
                 let aligned = (data.len() / 4) * 4;
-                let mut grouped = byte_group_fp32(&data[..aligned]);
+                let mut grouped = group_fn(&data[..aligned]);
                 grouped.extend_from_slice(&data[aligned..]);
                 grouped
             }
@@ -452,24 +493,34 @@ fn group_block(data: &[u8], dtype: DType) -> Vec<u8> {
 }
 
 /// Byte-ungroup a block according to the given dtype.
-fn ungroup_block(data: &[u8], dtype: DType) -> Vec<u8> {
+fn ungroup_block(data: &[u8], dtype: DType, exponent_aligned: bool) -> Vec<u8> {
     match dtype {
         DType::BFloat16 | DType::Float16 => {
+            let ungroup_fn = if exponent_aligned {
+                byte_ungroup_bf16_exponent_aligned
+            } else {
+                byte_ungroup_bf16
+            };
             if data.len() % 2 == 0 {
-                byte_ungroup_bf16(data)
+                ungroup_fn(data)
             } else {
                 let aligned = (data.len() / 2) * 2;
-                let mut ungrouped = byte_ungroup_bf16(&data[..aligned]);
+                let mut ungrouped = ungroup_fn(&data[..aligned]);
                 ungrouped.extend_from_slice(&data[aligned..]);
                 ungrouped
             }
         }
         DType::Float32 => {
+            let ungroup_fn = if exponent_aligned {
+                byte_ungroup_fp32_exponent_aligned
+            } else {
+                byte_ungroup_fp32
+            };
             if data.len() % 4 == 0 {
-                byte_ungroup_fp32(data)
+                ungroup_fn(data)
             } else {
                 let aligned = (data.len() / 4) * 4;
-                let mut ungrouped = byte_ungroup_fp32(&data[..aligned]);
+                let mut ungrouped = ungroup_fn(&data[..aligned]);
                 ungrouped.extend_from_slice(&data[aligned..]);
                 ungrouped
             }
@@ -916,5 +967,40 @@ mod tests {
 
         assert_eq!(data1, dec1);
         assert_eq!(data2, dec2);
+    }
+
+    #[test]
+    fn test_streaming_exponent_aligned_roundtrip() {
+        let mut compressor =
+            StreamingCompressor::new(CompressionConfig::default()).with_exponent_aligned(true);
+
+        for (dtype, data) in [
+            (
+                DType::BFloat16,
+                (0..20_000u16)
+                    .flat_map(|i| {
+                        let sign = (i & 1) << 15;
+                        let exp = (124 + (i % 6)) << 7;
+                        let mant = (i.wrapping_mul(13)) & 0x7F;
+                        (sign | exp | mant).to_le_bytes()
+                    })
+                    .collect::<Vec<u8>>(),
+            ),
+            (
+                DType::Float32,
+                (0..10_000u32)
+                    .flat_map(|i| ((i as f32 * 0.001) - 5.0).to_bits().to_le_bytes())
+                    .collect::<Vec<u8>>(),
+            ),
+        ] {
+            let mut writer = compressor.begin(dtype);
+            for chunk in data.chunks(4096) {
+                writer.write_chunk(chunk).unwrap();
+            }
+            let compressed = writer.finish().unwrap();
+            assert_ne!(compressed[6] & FLAG_EXPONENT_ALIGNED, 0);
+            let decoded = StreamingCompressor::decompress(&compressed, dtype).unwrap();
+            assert_eq!(decoded, data, "Exponent-aligned streaming roundtrip failed for {dtype:?}");
+        }
     }
 }

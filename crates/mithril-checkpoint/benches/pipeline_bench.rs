@@ -4,7 +4,8 @@
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use mithril_checkpoint::delta::{
-    compress_structured_delta, decompress_structured_delta, DeltaEncoder, DeltaEncoding,
+    compress_structured_delta, compress_structured_trajectory, decompress_structured_delta,
+    decompress_structured_trajectory, DeltaEncoder, DeltaEncoding,
 };
 use mithril_checkpoint::pipeline::{CheckpointCompressor, CompressionConfig};
 use mithril_core::types::DType;
@@ -389,6 +390,63 @@ fn bench_dense_adamw_deltas(c: &mut Criterion) {
         });
     });
 
+    // 2-step ULPack momentum trajectory benchmark (FP32, 5M params = 20MB, beta1 = 0.9)
+    let mut traj_step0 = Vec::with_capacity(5_000_000 * 4);
+    let mut traj_step1 = Vec::with_capacity(5_000_000 * 4);
+    let mut traj_step2 = Vec::with_capacity(5_000_000 * 4);
+    for _ in 0..5_000_000 {
+        let w0 = (rng.gen::<f32>() + rng.gen::<f32>() - 1.0) * 0.05;
+        let vel = (rng.gen::<f32>() - 0.5) * 4e-4;
+        let noise = (rng.gen::<f32>() - 0.5) * 4e-5;
+        let w1 = w0 + vel;
+        let w2 = w1 + vel * 0.9 + noise;
+        traj_step0.extend_from_slice(&w0.to_le_bytes());
+        traj_step1.extend_from_slice(&w1.to_le_bytes());
+        traj_step2.extend_from_slice(&w2.to_le_bytes());
+    }
+    let traj_xor = compressor
+        .compress_with_delta(&traj_step2, DType::Float32, Some(&traj_step1))
+        .unwrap();
+    let traj_1step = compress_structured_delta(
+        &traj_step2,
+        Some(&traj_step1),
+        DType::Float32,
+        DeltaEncoding::FloatOrderedZigZag,
+        3,
+        true,
+    )
+    .unwrap();
+    let traj_2step = compress_structured_trajectory(
+        &traj_step2,
+        &traj_step1,
+        Some(&traj_step0),
+        DType::Float32,
+        3,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        decompress_structured_trajectory(
+            &traj_2step,
+            DType::Float32,
+            traj_step2.len(),
+            Some(&traj_step1),
+            Some(&traj_step0)
+        )
+        .unwrap(),
+        traj_step2
+    );
+    let orig_traj = traj_step2.len() as f64;
+    eprintln!(
+        "[momentum_traj fp32_20MB] XOR={:.2}x ({} B) | 1-step OrderedZigZag={:.2}x ({} B) | 2-step ULPack Trajectory={:.2}x ({} B)",
+        orig_traj / traj_xor.len() as f64,
+        traj_xor.len(),
+        orig_traj / traj_1step.len() as f64,
+        traj_1step.len(),
+        orig_traj / traj_2step.len() as f64,
+        traj_2step.len()
+    );
+
     group.throughput(Throughput::Bytes(bf16_curr.len() as u64));
     group.bench_function("bf16_standalone_legacy", |b| {
         b.iter(|| compressor.compress(&bf16_curr, DType::BFloat16).unwrap());
@@ -398,6 +456,21 @@ fn bench_dense_adamw_deltas(c: &mut Criterion) {
             compressor
                 .compress_exponent_aligned(&bf16_curr, DType::BFloat16, true)
                 .unwrap()
+        });
+    });
+
+    group.throughput(Throughput::Bytes(traj_step2.len() as u64));
+    group.bench_function("fp32_trajectory_2step", |b| {
+        b.iter(|| {
+            compress_structured_trajectory(
+                &traj_step2,
+                &traj_step1,
+                Some(&traj_step0),
+                DType::Float32,
+                3,
+                true,
+            )
+            .unwrap()
         });
     });
 

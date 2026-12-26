@@ -53,6 +53,12 @@ const FRAME_MODE_ORDERED_ZIGZAG: u8 = 1;
 /// Frame mode tag: standalone ZipNN-style exponent-aligned bit-rotated planes.
 const FRAME_MODE_STANDALONE_ALIGNED: u8 = 2;
 
+/// Frame mode tag: 2-step ULPack momentum trajectory predictor (damped `alpha = 0.5`).
+const FRAME_MODE_TRAJECTORY_HALF: u8 = 3;
+
+/// Frame mode tag: 2-step ULPack momentum trajectory predictor (full linear `alpha = 1.0`).
+const FRAME_MODE_TRAJECTORY_FULL: u8 = 4;
+
 /// Default Shannon entropy threshold (bits/byte, max 8.0) above which a byte plane
 /// bypasses zstd compression and is stored raw.
 pub const DEFAULT_ENTROPY_BYPASS_THRESHOLD: f64 = 7.75;
@@ -164,22 +170,42 @@ pub fn zigzag_decode_u64(z: u64) -> i64 {
     ((z >> 1) as i64) ^ (-((z & 1) as i64))
 }
 
-/// Estimate the Shannon entropy (in bits per byte, `0.0..=8.0`) of a byte plane
-/// via fast stride sampling (at most 4,096 samples, taking < 5 microseconds).
-#[must_use]
-pub fn estimate_plane_entropy(plane: &[u8]) -> f64 {
+/// Fast sampled statistics of a byte plane for entropy-bypass and codec selection.
+#[derive(Debug, Clone, Copy)]
+struct PlaneStats {
+    /// Estimated Shannon entropy in bits/byte (`0.0..=8.0`).
+    entropy: f64,
+    /// Fraction of sampled adjacent byte pairs that are equal (`0.0..=1.0`).
+    run_rate: f64,
+}
+
+/// Estimate Shannon entropy and adjacent-byte run rate in a single `< 5 µs` strided pass.
+fn analyze_plane(plane: &[u8]) -> PlaneStats {
     const MAX_SAMPLES: usize = 4096;
     if plane.is_empty() {
-        return 0.0;
+        return PlaneStats {
+            entropy: 0.0,
+            run_rate: 1.0,
+        };
     }
 
     let mut counts = [0u32; 256];
     let stride = (plane.len() / MAX_SAMPLES).max(1);
     let mut total = 0u32;
+    let mut equal_adj = 0u32;
+    let mut adj_total = 0u32;
     let mut idx = 0usize;
+    let last = plane.len() - 1;
     while idx < plane.len() {
-        counts[plane[idx] as usize] += 1;
+        let b = plane[idx];
+        counts[b as usize] += 1;
         total += 1;
+        if idx < last {
+            adj_total += 1;
+            if b == plane[idx + 1] {
+                equal_adj += 1;
+            }
+        }
         idx += stride;
     }
 
@@ -191,7 +217,20 @@ pub fn estimate_plane_entropy(plane: &[u8]) -> f64 {
             entropy -= p * p.log2();
         }
     }
-    entropy
+    let run_rate = if adj_total > 0 {
+        equal_adj as f64 / adj_total as f64
+    } else {
+        0.0
+    };
+
+    PlaneStats { entropy, run_rate }
+}
+
+/// Estimate the Shannon entropy (in bits per byte, `0.0..=8.0`) of a byte plane
+/// via fast stride sampling (at most 4,096 samples, taking < 5 microseconds).
+#[must_use]
+pub fn estimate_plane_entropy(plane: &[u8]) -> f64 {
+    analyze_plane(plane).entropy
 }
 
 /// Delta encoder using XOR encoding.
@@ -710,25 +749,148 @@ pub fn compress_structured_delta(
         },
     };
 
+    encode_mdf1_planes(mode_tag, planes, zstd_level, entropy_bypass)
+}
+
+/// Compress a checkpoint using an adaptive 2-step ULPack momentum trajectory predictor
+/// (`arXiv:2610.14184`) when two prior steps (`previous = w_{t-1}`, `prev2 = w_{t-2}`) are
+/// available.
+///
+/// Samples up to 4,096 elements in `< 5 µs` to compare mean absolute ULP residuals across:
+/// - `alpha = 0.0` (standard 1-step `FloatOrderedZigZag`, zero overhead on uncorrelated updates)
+/// - `alpha = 0.5` (damped momentum extrapolation `pred = u_{t-1} + ((u_{t-1} - u_{t-2}) >> 1)`)
+/// - `alpha = 1.0` (full linear momentum extrapolation `pred = u_{t-1} + (u_{t-1} - u_{t-2})`)
+///
+/// Picks the lowest-residual predictor automatically and writes a self-describing `MDF1` frame
+/// decoded losslessly by [`decompress_structured_trajectory`].
+pub fn compress_structured_trajectory(
+    current: &[u8],
+    previous: &[u8],
+    prev2: Option<&[u8]>,
+    dtype: DType,
+    zstd_level: i32,
+    entropy_bypass: bool,
+) -> Result<Vec<u8>> {
+    assert_eq!(current.len(), previous.len(), "Checkpoint sizes must match");
+
+    let Some(p2) = prev2.filter(|p2| p2.len() == current.len()) else {
+        return compress_structured_delta(
+            current,
+            Some(previous),
+            dtype,
+            DeltaEncoding::FloatOrderedZigZag,
+            zstd_level,
+            entropy_bypass,
+        );
+    };
+
+    if current.is_empty() {
+        return compress_structured_delta(
+            current,
+            Some(previous),
+            dtype,
+            DeltaEncoding::FloatOrderedZigZag,
+            zstd_level,
+            entropy_bypass,
+        );
+    }
+
+    let (mode_tag, planes): (u8, Vec<Vec<u8>>) = match dtype {
+        DType::BFloat16 | DType::Float16 if current.len() % 2 == 0 => {
+            let mode = select_trajectory_mode_u16(current, previous, p2);
+            match mode {
+                FRAME_MODE_TRAJECTORY_HALF => (
+                    mode,
+                    fused_trajectory_planes_u16(current, previous, p2, false),
+                ),
+                FRAME_MODE_TRAJECTORY_FULL => (
+                    mode,
+                    fused_trajectory_planes_u16(current, previous, p2, true),
+                ),
+                _ => (
+                    FRAME_MODE_ORDERED_ZIGZAG,
+                    fused_ordered_zigzag_planes_u16(current, previous),
+                ),
+            }
+        }
+        DType::Float32 if current.len() % 4 == 0 => {
+            let mode = select_trajectory_mode_u32(current, previous, p2);
+            match mode {
+                FRAME_MODE_TRAJECTORY_HALF => (
+                    mode,
+                    fused_trajectory_planes_u32(current, previous, p2, false),
+                ),
+                FRAME_MODE_TRAJECTORY_FULL => (
+                    mode,
+                    fused_trajectory_planes_u32(current, previous, p2, true),
+                ),
+                _ => (
+                    FRAME_MODE_ORDERED_ZIGZAG,
+                    fused_ordered_zigzag_planes_u32(current, previous),
+                ),
+            }
+        }
+        _ => {
+            return compress_structured_delta(
+                current,
+                Some(previous),
+                dtype,
+                DeltaEncoding::FloatOrderedZigZag,
+                zstd_level,
+                entropy_bypass,
+            );
+        }
+    };
+
+    encode_mdf1_planes(mode_tag, planes, zstd_level, entropy_bypass)
+}
+
+/// Helper to pack already-split byte planes into an `MDF1` frame with parallel striped zstd
+/// and optional Shannon-entropy bypass.
+fn encode_mdf1_planes(
+    mode_tag: u8,
+    planes: Vec<Vec<u8>>,
+    zstd_level: i32,
+    entropy_bypass: bool,
+) -> Result<Vec<u8>> {
     let num_planes = planes.len();
     debug_assert!(num_planes <= 8);
 
-    // Compress each plane independently in parallel (and in parallel 1 MB stripes for large planes).
     let encoded_planes: Result<Vec<EncodedPlane>> = planes
         .into_par_iter()
         .map(|plane| {
-            let should_bypass = entropy_bypass
-                && plane.len() >= 1024
-                && estimate_plane_entropy(&plane) > DEFAULT_ENTROPY_BYPASS_THRESHOLD;
+            let stats = if plane.len() >= 1024 {
+                Some(analyze_plane(&plane))
+            } else {
+                None
+            };
 
+            let should_bypass = entropy_bypass
+                && stats.is_some_and(|s| s.entropy > DEFAULT_ENTROPY_BYPASS_THRESHOLD);
             if should_bypass {
                 return Ok(EncodedPlane::Raw(plane));
             }
 
+            // For i.i.d. skewed-symbol planes (e.g., BF16/FP32 exponents or dense low-byte deltas)
+            // where compression comes predominantly from Huffman/FSE rather than deep LZ77 matches,
+            // use zstd level 1 (fast single-probe LZ77 + full Huffman/FSE literals) when level 2-3
+            // is requested. Avoids negative levels which disable Huffman literal compression.
+            let effective_level = match stats {
+                Some(s)
+                    if entropy_bypass
+                        && (2..=3).contains(&zstd_level)
+                        && s.entropy > 1.2
+                        && s.run_rate < 0.35 =>
+                {
+                    1
+                }
+                _ => zstd_level,
+            };
+
             let stripes: Result<Vec<Vec<u8>>> = plane
                 .par_chunks(PLANE_STRIPE_SIZE)
                 .map(|stripe| {
-                    zstd::bulk::compress(stripe, zstd_level)
+                    zstd::bulk::compress(stripe, effective_level)
                         .map_err(|e| MithrilError::Compression(e.to_string()))
                 })
                 .collect();
@@ -736,7 +898,6 @@ pub fn compress_structured_delta(
 
             let compressed_bytes: usize =
                 4 + stripes.len() * 4 + stripes.iter().map(Vec::len).sum::<usize>();
-            // Never expand a plane: store raw if striped zstd did not shrink it.
             if compressed_bytes >= plane.len() {
                 Ok(EncodedPlane::Raw(plane))
             } else {
@@ -797,6 +958,17 @@ pub fn compress_structured_delta(
     Ok(out)
 }
 
+/// Decompress an `MDF1` structured frame that may use a 2-step trajectory predictor.
+pub fn decompress_structured_trajectory(
+    framed: &[u8],
+    dtype: DType,
+    original_size: usize,
+    previous: Option<&[u8]>,
+    prev2: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    decompress_structured_internal(framed, dtype, original_size, previous, prev2)
+}
+
 /// Parsed view of a single plane inside an `MDF1` frame prior to decompression.
 enum ParsedPlane<'a> {
     Raw(&'a [u8]),
@@ -809,6 +981,16 @@ pub fn decompress_structured_delta(
     dtype: DType,
     original_size: usize,
     previous: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    decompress_structured_internal(framed, dtype, original_size, previous, None)
+}
+
+fn decompress_structured_internal(
+    framed: &[u8],
+    dtype: DType,
+    original_size: usize,
+    previous: Option<&[u8]>,
+    prev2: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
     if framed.len() < 12 || &framed[0..4] != STRUCTURED_FRAME_MAGIC {
         return Err(MithrilError::Decompression(
@@ -975,6 +1157,35 @@ pub fn decompress_structured_delta(
                 (DType::Float64, 8) => Ok(fused_decode_ordered_zigzag_planes_u64(&p_refs, prev)),
                 _ => Err(MithrilError::Decompression(
                     "Mismatched dtype/planes for MDF1 ordered-zigzag frame".into(),
+                )),
+            }
+        }
+        FRAME_MODE_TRAJECTORY_HALF | FRAME_MODE_TRAJECTORY_FULL => {
+            let full = mode_tag == FRAME_MODE_TRAJECTORY_FULL;
+            let prev = previous.ok_or_else(|| {
+                MithrilError::Decompression(
+                    "Reference checkpoint (t-1) required for MDF1 trajectory frame".into(),
+                )
+            })?;
+            let p2 = prev2.ok_or_else(|| {
+                MithrilError::Decompression(
+                    "Second reference checkpoint (t-2) required for MDF1 trajectory frame".into(),
+                )
+            })?;
+            if prev.len() != original_size || p2.len() != original_size {
+                return Err(MithrilError::Decompression(
+                    "Trajectory reference checkpoint size mismatch".into(),
+                ));
+            }
+            match (dtype, num_planes) {
+                (DType::BFloat16 | DType::Float16, 2) => Ok(fused_decode_trajectory_planes_u16(
+                    p_refs[0], p_refs[1], prev, p2, full,
+                )),
+                (DType::Float32, 4) => Ok(fused_decode_trajectory_planes_u32(
+                    p_refs[0], p_refs[1], p_refs[2], p_refs[3], prev, p2, full,
+                )),
+                _ => Err(MithrilError::Decompression(
+                    "Mismatched dtype/planes for MDF1 trajectory frame".into(),
                 )),
             }
         }
@@ -1522,6 +1733,324 @@ fn fused_decode_xor_planes_u32(
     out
 }
 
+// --- 2-step ULPack adaptive trajectory predictor kernels ---
+
+fn select_trajectory_mode_u16(current: &[u8], prev: &[u8], prev2: &[u8]) -> u8 {
+    let n = current.len() / 2;
+    if n == 0 {
+        return FRAME_MODE_ORDERED_ZIGZAG;
+    }
+    let stride = (n / 4096).max(1);
+    let (mut err0, mut err_half, mut err_full) = (0u64, 0u64, 0u64);
+    let mut idx = 0usize;
+    while idx < n {
+        let b = idx * 2;
+        let oc = float_to_ordered_u16(u16::from_le_bytes([current[b], current[b + 1]]));
+        let op1 = float_to_ordered_u16(u16::from_le_bytes([prev[b], prev[b + 1]]));
+        let op2 = float_to_ordered_u16(u16::from_le_bytes([prev2[b], prev2[b + 1]]));
+        let step_prev = op1.wrapping_sub(op2) as i16;
+        let pred_half = op1.wrapping_add((step_prev >> 1) as u16);
+        let pred_full = op1.wrapping_add(step_prev as u16);
+
+        let z0 = zigzag_encode_i16(oc.wrapping_sub(op1) as i16);
+        let zh = zigzag_encode_i16(oc.wrapping_sub(pred_half) as i16);
+        let zf = zigzag_encode_i16(oc.wrapping_sub(pred_full) as i16);
+
+        // Sum bit-lengths (log2 entropy proxy) so near-zero octave-crossing outliers
+        // cannot swamp the true compressed bit cost of the bulk weights.
+        err0 += (16 - z0.leading_zeros()) as u64;
+        err_half += (16 - zh.leading_zeros()) as u64;
+        err_full += (16 - zf.leading_zeros()) as u64;
+        idx += stride;
+    }
+
+    if err_full < err_half && err_full < err0 {
+        FRAME_MODE_TRAJECTORY_FULL
+    } else if err_half < err0 {
+        FRAME_MODE_TRAJECTORY_HALF
+    } else {
+        FRAME_MODE_ORDERED_ZIGZAG
+    }
+}
+
+fn select_trajectory_mode_u32(current: &[u8], prev: &[u8], prev2: &[u8]) -> u8 {
+    let n = current.len() / 4;
+    if n == 0 {
+        return FRAME_MODE_ORDERED_ZIGZAG;
+    }
+    let stride = (n / 4096).max(1);
+    let (mut err0, mut err_half, mut err_full) = (0u128, 0u128, 0u128);
+    let mut idx = 0usize;
+    while idx < n {
+        let b = idx * 4;
+        let oc = float_to_ordered_u32(u32::from_le_bytes([
+            current[b],
+            current[b + 1],
+            current[b + 2],
+            current[b + 3],
+        ]));
+        let op1 = float_to_ordered_u32(u32::from_le_bytes([
+            prev[b],
+            prev[b + 1],
+            prev[b + 2],
+            prev[b + 3],
+        ]));
+        let op2 = float_to_ordered_u32(u32::from_le_bytes([
+            prev2[b],
+            prev2[b + 1],
+            prev2[b + 2],
+            prev2[b + 3],
+        ]));
+        let step_prev = op1.wrapping_sub(op2) as i32;
+        let pred_half = op1.wrapping_add((step_prev >> 1) as u32);
+        let pred_full = op1.wrapping_add(step_prev as u32);
+
+        let z0 = zigzag_encode_i32(oc.wrapping_sub(op1) as i32);
+        let zh = zigzag_encode_i32(oc.wrapping_sub(pred_half) as i32);
+        let zf = zigzag_encode_i32(oc.wrapping_sub(pred_full) as i32);
+
+        // Sum bit-lengths (log2 entropy proxy) so near-zero octave-crossing outliers
+        // cannot swamp the true compressed bit cost of the bulk weights.
+        err0 += (32 - z0.leading_zeros()) as u128;
+        err_half += (32 - zh.leading_zeros()) as u128;
+        err_full += (32 - zf.leading_zeros()) as u128;
+        idx += stride;
+    }
+
+    if err_full < err_half && err_full < err0 {
+        FRAME_MODE_TRAJECTORY_FULL
+    } else if err_half < err0 {
+        FRAME_MODE_TRAJECTORY_HALF
+    } else {
+        FRAME_MODE_ORDERED_ZIGZAG
+    }
+}
+
+fn fused_trajectory_planes_u16(
+    current: &[u8],
+    prev: &[u8],
+    prev2: &[u8],
+    full: bool,
+) -> Vec<Vec<u8>> {
+    let n = current.len() / 2;
+    let mut p_hi = vec![0u8; n];
+    let mut p_lo = vec![0u8; n];
+    let shift = if full { 0u32 } else { 1u32 };
+
+    let run = |hi: &mut [u8], lo: &mut [u8], cur_s: &[u8], p1_s: &[u8], p2_s: &[u8]| {
+        for (i, ((c, p1), p2)) in cur_s
+            .chunks_exact(2)
+            .zip(p1_s.chunks_exact(2))
+            .zip(p2_s.chunks_exact(2))
+            .enumerate()
+        {
+            let oc = float_to_ordered_u16(u16::from_le_bytes([c[0], c[1]]));
+            let op1 = float_to_ordered_u16(u16::from_le_bytes([p1[0], p1[1]]));
+            let op2 = float_to_ordered_u16(u16::from_le_bytes([p2[0], p2[1]]));
+            let pred = op1.wrapping_add(((op1.wrapping_sub(op2) as i16) >> shift) as u16);
+            let zz = zigzag_encode_i16(oc.wrapping_sub(pred) as i16).to_le_bytes();
+            hi[i] = zz[1];
+            lo[i] = zz[0];
+        }
+    };
+
+    if current.len() >= PARALLEL_THRESHOLD {
+        const CHUNK: usize = 32 * 1024;
+        p_hi.par_chunks_mut(CHUNK)
+            .zip(p_lo.par_chunks_mut(CHUNK))
+            .enumerate()
+            .for_each(|(idx, (hi, lo))| {
+                let off = idx * CHUNK * 2;
+                let len = hi.len() * 2;
+                run(
+                    hi,
+                    lo,
+                    &current[off..off + len],
+                    &prev[off..off + len],
+                    &prev2[off..off + len],
+                );
+            });
+    } else {
+        run(&mut p_hi, &mut p_lo, current, prev, prev2);
+    }
+
+    vec![p_hi, p_lo]
+}
+
+fn fused_decode_trajectory_planes_u16(
+    p_hi: &[u8],
+    p_lo: &[u8],
+    prev: &[u8],
+    prev2: &[u8],
+    full: bool,
+) -> Vec<u8> {
+    let total = prev.len();
+    let mut out = vec![0u8; total];
+    let shift = if full { 0u32 } else { 1u32 };
+
+    let run = |dst: &mut [u8], hi: &[u8], lo: &[u8], p1_s: &[u8], p2_s: &[u8]| {
+        for (i, ((o, p1), p2)) in dst
+            .chunks_exact_mut(2)
+            .zip(p1_s.chunks_exact(2))
+            .zip(p2_s.chunks_exact(2))
+            .enumerate()
+        {
+            let zz = u16::from_le_bytes([lo[i], hi[i]]);
+            let res = zigzag_decode_u16(zz) as u16;
+            let op1 = float_to_ordered_u16(u16::from_le_bytes([p1[0], p1[1]]));
+            let op2 = float_to_ordered_u16(u16::from_le_bytes([p2[0], p2[1]]));
+            let pred = op1.wrapping_add(((op1.wrapping_sub(op2) as i16) >> shift) as u16);
+            let restored = ordered_to_float_u16(pred.wrapping_add(res)).to_le_bytes();
+            o[0] = restored[0];
+            o[1] = restored[1];
+        }
+    };
+
+    if total >= PARALLEL_THRESHOLD {
+        const CHUNK: usize = 64 * 1024;
+        out.par_chunks_mut(CHUNK).enumerate().for_each(|(idx, dst)| {
+            let byte_off = idx * CHUNK;
+            let elem_off = byte_off / 2;
+            let cnt = dst.len() / 2;
+            run(
+                dst,
+                &p_hi[elem_off..elem_off + cnt],
+                &p_lo[elem_off..elem_off + cnt],
+                &prev[byte_off..byte_off + dst.len()],
+                &prev2[byte_off..byte_off + dst.len()],
+            );
+        });
+    } else {
+        run(&mut out, p_hi, p_lo, prev, prev2);
+    }
+
+    out
+}
+
+fn fused_trajectory_planes_u32(
+    current: &[u8],
+    prev: &[u8],
+    prev2: &[u8],
+    full: bool,
+) -> Vec<Vec<u8>> {
+    let n = current.len() / 4;
+    let mut p3 = vec![0u8; n];
+    let mut p2 = vec![0u8; n];
+    let mut p1 = vec![0u8; n];
+    let mut p0 = vec![0u8; n];
+    let shift = if full { 0u32 } else { 1u32 };
+
+    let run = |c3: &mut [u8],
+               c2: &mut [u8],
+               c1: &mut [u8],
+               c0: &mut [u8],
+               cur_s: &[u8],
+               p1_s: &[u8],
+               p2_s: &[u8]| {
+        for (i, ((c, w1), w2)) in cur_s
+            .chunks_exact(4)
+            .zip(p1_s.chunks_exact(4))
+            .zip(p2_s.chunks_exact(4))
+            .enumerate()
+        {
+            let oc = float_to_ordered_u32(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            let op1 = float_to_ordered_u32(u32::from_le_bytes([w1[0], w1[1], w1[2], w1[3]]));
+            let op2 = float_to_ordered_u32(u32::from_le_bytes([w2[0], w2[1], w2[2], w2[3]]));
+            let pred = op1.wrapping_add(((op1.wrapping_sub(op2) as i32) >> shift) as u32);
+            let zz = zigzag_encode_i32(oc.wrapping_sub(pred) as i32).to_le_bytes();
+            c3[i] = zz[3];
+            c2[i] = zz[2];
+            c1[i] = zz[1];
+            c0[i] = zz[0];
+        }
+    };
+
+    if current.len() >= PARALLEL_THRESHOLD {
+        const CHUNK: usize = 16 * 1024;
+        p3.par_chunks_mut(CHUNK)
+            .zip(p2.par_chunks_mut(CHUNK))
+            .zip(p1.par_chunks_mut(CHUNK))
+            .zip(p0.par_chunks_mut(CHUNK))
+            .enumerate()
+            .for_each(|(idx, (((c3, c2), c1), c0))| {
+                let off = idx * CHUNK * 4;
+                let len = c3.len() * 4;
+                run(
+                    c3,
+                    c2,
+                    c1,
+                    c0,
+                    &current[off..off + len],
+                    &prev[off..off + len],
+                    &prev2[off..off + len],
+                );
+            });
+    } else {
+        run(&mut p3, &mut p2, &mut p1, &mut p0, current, prev, prev2);
+    }
+
+    vec![p3, p2, p1, p0]
+}
+
+fn fused_decode_trajectory_planes_u32(
+    p3: &[u8],
+    p2: &[u8],
+    p1: &[u8],
+    p0: &[u8],
+    prev: &[u8],
+    prev2: &[u8],
+    full: bool,
+) -> Vec<u8> {
+    let total = prev.len();
+    let mut out = vec![0u8; total];
+    let shift = if full { 0u32 } else { 1u32 };
+
+    let run = |dst: &mut [u8],
+               c3: &[u8],
+               c2: &[u8],
+               c1: &[u8],
+               c0: &[u8],
+               p1_s: &[u8],
+               p2_s: &[u8]| {
+        for (i, ((o, w1), w2)) in dst
+            .chunks_exact_mut(4)
+            .zip(p1_s.chunks_exact(4))
+            .zip(p2_s.chunks_exact(4))
+            .enumerate()
+        {
+            let zz = u32::from_le_bytes([c0[i], c1[i], c2[i], c3[i]]);
+            let res = zigzag_decode_u32(zz) as u32;
+            let op1 = float_to_ordered_u32(u32::from_le_bytes([w1[0], w1[1], w1[2], w1[3]]));
+            let op2 = float_to_ordered_u32(u32::from_le_bytes([w2[0], w2[1], w2[2], w2[3]]));
+            let pred = op1.wrapping_add(((op1.wrapping_sub(op2) as i32) >> shift) as u32);
+            let restored = ordered_to_float_u32(pred.wrapping_add(res)).to_le_bytes();
+            o.copy_from_slice(&restored);
+        }
+    };
+
+    if total >= PARALLEL_THRESHOLD {
+        const CHUNK: usize = 64 * 1024;
+        out.par_chunks_mut(CHUNK).enumerate().for_each(|(idx, dst)| {
+            let byte_off = idx * CHUNK;
+            let elem_off = byte_off / 4;
+            let cnt = dst.len() / 4;
+            run(
+                dst,
+                &p3[elem_off..elem_off + cnt],
+                &p2[elem_off..elem_off + cnt],
+                &p1[elem_off..elem_off + cnt],
+                &p0[elem_off..elem_off + cnt],
+                &prev[byte_off..byte_off + dst.len()],
+                &prev2[byte_off..byte_off + dst.len()],
+            );
+        });
+    } else {
+        run(&mut out, p3, p2, p1, p0, prev, prev2);
+    }
+
+    out
+}
+
 // =============================================================================
 // DeltaCompressor: Reference-tracked delta compression
 // =============================================================================
@@ -1866,6 +2395,69 @@ impl DeltaCompressor {
             original_size,
             reference.map(|r| r.data()),
         )
+    }
+
+    /// Compress a checkpoint using 2-step ULPack adaptive trajectory prediction
+    /// given two stored references (`reference_key = t-1`, `prev2_key = t-2`).
+    pub fn compress_with_trajectory(
+        &mut self,
+        key: &str,
+        data: &[u8],
+        reference_key: &str,
+        prev2_key: Option<&str>,
+        dtype: DType,
+    ) -> Result<(Vec<u8>, DeltaStats)> {
+        let ref1 = self.find_reference(reference_key);
+        let ref2 = prev2_key.and_then(|k| self.find_reference(k));
+
+        let (compressed, stats) = if let Some(r1) = ref1 {
+            if r1.size == data.len() {
+                let p2 = ref2.filter(|r| r.size == data.len()).map(|r| r.data());
+                let compressed = compress_structured_trajectory(
+                    data,
+                    r1.data(),
+                    p2,
+                    dtype,
+                    self.config.zstd_level,
+                    self.entropy_bypass,
+                )?;
+                let stats = DeltaStats {
+                    original_size: data.len(),
+                    compressed_size: compressed.len(),
+                    ratio: data.len() as f64 / compressed.len() as f64,
+                    sparsity: 0.0,
+                    used_delta: true,
+                    reference_key: Some(reference_key.to_string()),
+                };
+                (compressed, stats)
+            } else {
+                self.compress_standalone(data, dtype)?
+            }
+        } else {
+            self.compress_standalone(data, dtype)?
+        };
+
+        self.store_reference(key, data);
+        Ok((compressed, stats))
+    }
+
+    /// Decompress a checkpoint compressed with [`compress_with_trajectory`](Self::compress_with_trajectory).
+    pub fn decompress_checkpoint_trajectory(
+        &self,
+        data: &[u8],
+        original_size: usize,
+        reference_key: Option<&str>,
+        prev2_key: Option<&str>,
+        dtype: DType,
+    ) -> Result<Vec<u8>> {
+        let ref1 = reference_key.and_then(|k| self.find_reference(k)).map(|r| r.data());
+        let ref2 = prev2_key.and_then(|k| self.find_reference(k)).map(|r| r.data());
+        if is_structured_frame(data) {
+            decompress_structured_trajectory(data, dtype, original_size, ref1, ref2)
+        } else {
+            self.compressor
+                .decompress_with_delta(data, dtype, original_size, ref1)
+        }
     }
 
     /// Find a reference by key (linear search over Vec of tuples).
@@ -2554,5 +3146,70 @@ mod tests {
             })
             .collect();
         assert!(estimate_plane_entropy(&random) > 7.8);
+    }
+
+    #[test]
+    fn test_trajectory_predictor_beats_one_step_on_momentum_updates() {
+        // Simulate 3 steps of AdamW with beta1=0.9 momentum on 100K fp32 weights
+        let num_params = 100_000usize;
+        let mut rng = 0xDEAD_BEEF_1234_5678u64;
+        let mut next_f32 = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((rng >> 40) as f32) / ((1u64 << 24) as f32)
+        };
+
+        let mut step0 = Vec::with_capacity(num_params * 4);
+        let mut step1 = Vec::with_capacity(num_params * 4);
+        let mut step2 = Vec::with_capacity(num_params * 4);
+
+        for _ in 0..num_params {
+            let w0 = (next_f32() + next_f32() - 1.0) * 0.05;
+            let vel = (next_f32() - 0.5) * 4e-4;
+            let noise = (next_f32() - 0.5) * 4e-5;
+            let w1 = w0 + vel;
+            let w2 = w1 + vel * 0.9 + noise;
+            step0.extend_from_slice(&w0.to_le_bytes());
+            step1.extend_from_slice(&w1.to_le_bytes());
+            step2.extend_from_slice(&w2.to_le_bytes());
+        }
+
+        let one_step = compress_structured_delta(
+            &step2,
+            Some(&step1),
+            DType::Float32,
+            DeltaEncoding::FloatOrderedZigZag,
+            3,
+            true,
+        )
+        .unwrap();
+
+        let traj = compress_structured_trajectory(
+            &step2,
+            &step1,
+            Some(&step0),
+            DType::Float32,
+            3,
+            true,
+        )
+        .unwrap();
+
+        // Must roundtrip 100% byte-for-byte
+        let decoded = decompress_structured_trajectory(
+            &traj,
+            DType::Float32,
+            step2.len(),
+            Some(&step1),
+            Some(&step0),
+        )
+        .unwrap();
+        assert_eq!(decoded, step2);
+
+        // Trajectory prediction must beat 1-step Ordered-ZigZag on momentum updates
+        assert!(
+            traj.len() < one_step.len(),
+            "Expected 2-step trajectory ({} B) < 1-step Ordered-ZigZag ({} B)",
+            traj.len(),
+            one_step.len()
+        );
     }
 }

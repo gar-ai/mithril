@@ -55,9 +55,9 @@ pub mod streaming;
 // Re-export main types
 pub use compressed_safetensors::{CompressedSafetensors, MstHeader, MstReader, MstWriter};
 pub use delta::{
-    compress_structured_delta, decompress_structured_delta, estimate_plane_entropy,
-    is_structured_frame, CheckpointSignature, DeltaCompressor, DeltaEncoder, DeltaEncoding,
-    DeltaStats,
+    compress_structured_delta, compress_structured_trajectory, decompress_structured_delta,
+    decompress_structured_trajectory, estimate_plane_entropy, is_structured_frame,
+    CheckpointSignature, DeltaCompressor, DeltaEncoder, DeltaEncoding, DeltaStats,
 };
 pub use formats::{SafetensorsHeader, SafetensorsReader, SafetensorsWriter, TensorData};
 pub use gguf::{

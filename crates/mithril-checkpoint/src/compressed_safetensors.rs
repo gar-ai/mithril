@@ -252,6 +252,9 @@ pub struct MstWriter {
     metadata: HashMap<String, String>,
     compressor: CheckpointCompressor,
     config: CompressionConfig,
+    /// Use ZipNN-style exponent-aligned bit-rotation + entropy bypass (`MDF1` framing)
+    /// for floating-point tensors when `byte_grouping` is enabled.
+    exponent_aligned: bool,
 }
 
 impl MstWriter {
@@ -265,12 +268,21 @@ impl MstWriter {
     #[must_use]
     pub fn with_config(config: CompressionConfig) -> Self {
         let compressor = CheckpointCompressor::new(config.clone());
+        let exponent_aligned = config.byte_grouping;
         Self {
             tensors: Vec::new(),
             metadata: HashMap::new(),
             compressor,
             config,
+            exponent_aligned,
         }
+    }
+
+    /// Enable or disable ZipNN-style exponent-aligned bit-rotation + entropy bypass.
+    #[must_use]
+    pub fn with_exponent_aligned(mut self, enabled: bool) -> Self {
+        self.exponent_aligned = enabled;
+        self
     }
 
     /// Add optional metadata.
@@ -328,10 +340,20 @@ impl MstWriter {
         };
 
         let uncompressed_size = data.len();
-        let compressed_data = self
-            .compressor
-            .compress(&data, dtype_enum)
-            .unwrap_or_else(|_| data.clone());
+        let use_structured = self.exponent_aligned
+            && self.config.byte_grouping
+            && uncompressed_size >= 4096
+            && matches!(dtype_enum, DType::BFloat16 | DType::Float16 | DType::Float32);
+
+        let compressed_data = if use_structured {
+            self.compressor
+                .compress_exponent_aligned(&data, dtype_enum, true)
+                .unwrap_or_else(|_| data.clone())
+        } else {
+            self.compressor
+                .compress(&data, dtype_enum)
+                .unwrap_or_else(|_| data.clone())
+        };
 
         self.tensors.push(TensorWriteInfo {
             name: name.into(),
@@ -789,5 +811,54 @@ mod tests {
         let mut reader = MstReader::open(temp_file.path()).unwrap();
         let decompressed = reader.read_tensor("weights").unwrap();
         assert_eq!(decompressed, data, "Roundtrip must be lossless");
+    }
+
+    #[test]
+    fn test_mst_exponent_aligned_vs_legacy_interop() {
+        let mut rng_state = 42u64;
+        let data: Vec<u8> = (0..30_000)
+            .flat_map(|_| {
+                rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let r = (rng_state >> 33) as u16;
+                let sign = ((r >> 15) & 1) << 15;
+                let exp = (124 + (r % 6)) << 7;
+                let mant = r & 0x7F;
+                (sign | exp | mant).to_le_bytes()
+            })
+            .collect();
+
+        // Write with ZipNN exponent-aligned MDF1 framing (default)
+        let mut writer_aligned = MstWriter::new();
+        writer_aligned.add_tensor("w", data.clone(), DType::BFloat16, vec![30_000]);
+        let f_aligned = NamedTempFile::new().unwrap();
+        writer_aligned.write_file(f_aligned.path()).unwrap();
+
+        // Write with legacy raw-zstd framing
+        let mut writer_legacy = MstWriter::new().with_exponent_aligned(false);
+        writer_legacy.add_tensor("w", data.clone(), DType::BFloat16, vec![30_000]);
+        let f_legacy = NamedTempFile::new().unwrap();
+        writer_legacy.write_file(f_legacy.path()).unwrap();
+
+        // Both must read transparently via MstReader and roundtrip bit-exact
+        assert_eq!(
+            MstReader::open(f_aligned.path())
+                .unwrap()
+                .read_tensor("w")
+                .unwrap(),
+            data
+        );
+        assert_eq!(
+            MstReader::open(f_legacy.path())
+                .unwrap()
+                .read_tensor("w")
+                .unwrap(),
+            data
+        );
+        assert!(
+            writer_aligned.compressed_size() < writer_legacy.compressed_size(),
+            "Exponent-aligned MST ({} B) should beat legacy ({} B)",
+            writer_aligned.compressed_size(),
+            writer_legacy.compressed_size()
+        );
     }
 }

@@ -1004,7 +1004,7 @@ mod tests {
         let n: GgufValue = 42u32.into();
         assert_eq!(n.as_u64(), Some(42));
 
-        let f: GgufValue = 3.14f32.into();
+        let f: GgufValue = 2.75f32.into();
         assert!(f.as_f64().is_some());
     }
 
