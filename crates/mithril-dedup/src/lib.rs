@@ -197,18 +197,27 @@ impl Deduplicator {
         let k = self.config.num_permutations;
         let (mut uf, candidate_count, verified_count) =
             if self.config.strategy == MinHashStrategy::SimdLinear && k > 0 && !texts.is_empty() {
-                // Single contiguous flat u32 matrix (zero per-doc heap allocations, 2x smaller L2 footprint)
+                // Single contiguous flat u32 matrix + fused L1-hot band hashing
+                let (num_bands, rows_per_band) = LshIndex::optimize_params(k, threshold);
                 let mut flat_sigs = vec![0u32; texts.len() * k];
+                let mut doc_band_hashes = vec![0u64; texts.len() * num_bands];
                 flat_sigs
                     .par_chunks_exact_mut(k)
+                    .zip(doc_band_hashes.par_chunks_exact_mut(num_bands))
                     .zip(texts.par_iter())
-                    .for_each(|(slot, text)| {
+                    .for_each(|((slot, bh_slot), text)| {
                         self.hasher.signature_u32_into(text, slot);
+                        for (b, bh_out) in bh_slot.iter_mut().enumerate() {
+                            let s = b * rows_per_band;
+                            *bh_out = LshIndex::hash_u32_band(&slot[s..s + rows_per_band]);
+                        }
                     });
 
-                LshIndex::cluster_flat_u32_radix(
+                LshIndex::cluster_flat_u32_open_addr(
                     &flat_sigs,
+                    &doc_band_hashes,
                     k,
+                    num_bands,
                     threshold,
                     self.config.verify_candidates,
                 )

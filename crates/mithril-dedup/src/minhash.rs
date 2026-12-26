@@ -39,26 +39,45 @@ fn mix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Fast case-insensitive word hash for shingling (ASCII bytes lowercased inline with
-/// zero heap allocation; non-ASCII tokens are pre-lowercased by `for_each_word_bytes`).
+/// Branchless SWAR ASCII lowercasing for 8 ASCII bytes packed in a `u64` (all bytes < 0x80).
+///
+/// For every ASCII byte `b in 0..128`: `b + 63` sets bit 7 iff `b >= 'A'`, and `b + 37` sets
+/// bit 7 iff `b > 'Z'`; masking `(b + 63) & !(b + 37) & 0x80` isolates `'A'..='Z'` and `>> 2`
+/// produces `0x20` to lowercase all 8 bytes in 4 ALU ops with zero branches.
+#[inline(always)]
+fn swar_lower_u64(v: u64) -> u64 {
+    let ge_a = v.wrapping_add(0x3F3F_3F3F_3F3F_3F3F);
+    let gt_z = v.wrapping_add(0x2525_2525_2525_2525);
+    let upper = (ge_a & !gt_z) & 0x8080_8080_8080_8080;
+    v | (upper >> 2)
+}
+
+/// Branchless SWAR ASCII lowercasing for 4 ASCII bytes packed in a `u32` (all bytes < 0x80).
+#[inline(always)]
+fn swar_lower_u32(v: u32) -> u32 {
+    let ge_a = v.wrapping_add(0x3F3F_3F3F);
+    let gt_z = v.wrapping_add(0x2525_2525);
+    let upper = (ge_a & !gt_z) & 0x8080_8080;
+    v | (upper >> 2)
+}
+
+/// Fast case-insensitive word hash for shingling (ASCII bytes lowercased inline via SWAR
+/// with zero heap allocation; non-ASCII tokens are pre-lowercased by `for_each_word_bytes`).
 #[inline(always)]
 fn hash_word_ascii_lower(bytes: &[u8]) -> u64 {
     let len = bytes.len();
     if len <= 8 {
         let mut v = 0u64;
         if len >= 4 {
-            let lo = u32::from_le_bytes([
-                bytes[0].to_ascii_lowercase(),
-                bytes[1].to_ascii_lowercase(),
-                bytes[2].to_ascii_lowercase(),
-                bytes[3].to_ascii_lowercase(),
-            ]) as u64;
-            let hi = u32::from_le_bytes([
-                bytes[len - 4].to_ascii_lowercase(),
-                bytes[len - 3].to_ascii_lowercase(),
-                bytes[len - 2].to_ascii_lowercase(),
-                bytes[len - 1].to_ascii_lowercase(),
-            ]) as u64;
+            let lo = swar_lower_u32(u32::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3],
+            ])) as u64;
+            let hi = swar_lower_u32(u32::from_le_bytes([
+                bytes[len - 4],
+                bytes[len - 3],
+                bytes[len - 2],
+                bytes[len - 1],
+            ])) as u64;
             v = lo | (hi << 32);
         } else if len > 0 {
             v = (bytes[0].to_ascii_lowercase() as u64)
@@ -67,26 +86,8 @@ fn hash_word_ascii_lower(bytes: &[u8]) -> u64 {
         }
         mix64(v ^ (len as u64).wrapping_mul(ROLL_BASE))
     } else if len <= 16 {
-        let lo = u64::from_le_bytes([
-            bytes[0].to_ascii_lowercase(),
-            bytes[1].to_ascii_lowercase(),
-            bytes[2].to_ascii_lowercase(),
-            bytes[3].to_ascii_lowercase(),
-            bytes[4].to_ascii_lowercase(),
-            bytes[5].to_ascii_lowercase(),
-            bytes[6].to_ascii_lowercase(),
-            bytes[7].to_ascii_lowercase(),
-        ]);
-        let hi = u64::from_le_bytes([
-            bytes[len - 8].to_ascii_lowercase(),
-            bytes[len - 7].to_ascii_lowercase(),
-            bytes[len - 6].to_ascii_lowercase(),
-            bytes[len - 5].to_ascii_lowercase(),
-            bytes[len - 4].to_ascii_lowercase(),
-            bytes[len - 3].to_ascii_lowercase(),
-            bytes[len - 2].to_ascii_lowercase(),
-            bytes[len - 1].to_ascii_lowercase(),
-        ]);
+        let lo = swar_lower_u64(u64::from_le_bytes(bytes[0..8].try_into().unwrap()));
+        let hi = swar_lower_u64(u64::from_le_bytes(bytes[len - 8..len].try_into().unwrap()));
         mix64(lo.wrapping_mul(ROLL_BASE) ^ hi ^ (len as u64))
     } else if len <= 64 {
         let mut buf = [0u8; 64];
@@ -108,31 +109,36 @@ fn hash_word(bytes: &[u8]) -> u64 {
 
 /// Call `f` with the raw byte slice of each whitespace-delimited word in `text`.
 ///
-/// Uses a zero-allocation ASCII byte scanner for ASCII text (with inline ASCII
-/// lowercasing in `hash_word`) and falls back to Unicode `to_lowercase()` +
-/// `split_whitespace` when any non-ASCII byte is present.
+/// Uses a single-pass zero-allocation ASCII scanner (no separate `is_ascii()` pre-scan),
+/// falling back cleanly to Unicode `to_lowercase()` + `split_whitespace()` from the exact
+/// word boundary if any non-ASCII byte (`>= 0x80`) is encountered.
 #[inline(always)]
 fn for_each_word_bytes<F: FnMut(&[u8])>(text: &str, mut f: F) {
-    if text.is_ascii() {
-        let bytes = text.as_bytes();
-        let len = bytes.len();
-        let mut i = 0;
-        while i < len {
-            while i < len && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            let start = i;
-            while i < len && !bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i > start {
-                f(&bytes[start..i]);
-            }
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
         }
-    } else {
-        let normalized = text.to_lowercase();
-        for word in normalized.split_whitespace() {
-            f(word.as_bytes());
+        let start = i;
+        while i < len {
+            let b = bytes[i];
+            if b >= 0x80 {
+                // Every byte before `start` was pure ASCII, so `start` is a valid UTF-8 boundary.
+                let normalized = text[start..].to_lowercase();
+                for word in normalized.split_whitespace() {
+                    f(word.as_bytes());
+                }
+                return;
+            }
+            if b.is_ascii_whitespace() {
+                break;
+            }
+            i += 1;
+        }
+        if i > start {
+            f(&bytes[start..i]);
         }
     }
 }
@@ -437,6 +443,18 @@ impl MinHasher {
             }
         }
 
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") {
+                // SAFETY: `is_x86_feature_detected!("avx2")` guarantees AVX2 support,
+                // and slice lengths match `self.a`/`self.b`.
+                unsafe {
+                    Self::update_linear_avx2(min_hashes, &self.a, &self.b, x);
+                }
+                return;
+            }
+        }
+
         #[cfg(not(target_arch = "aarch64"))]
         {
             let mut mh_chunks = min_hashes.chunks_exact_mut(8);
@@ -457,6 +475,44 @@ impl MinHasher {
                 let h = a_rem[j].wrapping_mul(x).wrapping_add(b_rem[j]);
                 mh_rem[j] = mh_rem[j].min(h);
             }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn update_linear_avx2(min_hashes: &mut [u32], a: &[u32], b: &[u32], x: u32) {
+        use std::arch::x86_64::{
+            __m256i, _mm256_add_epi32, _mm256_loadu_si256, _mm256_min_epu32, _mm256_mullo_epi32,
+            _mm256_set1_epi32, _mm256_storeu_si256,
+        };
+        let len = min_hashes.len();
+        let a_ptr = a.as_ptr();
+        let b_ptr = b.as_ptr();
+        let mh_ptr = min_hashes.as_mut_ptr();
+        let vx = _mm256_set1_epi32(x as i32);
+        let mut i = 0usize;
+        while i + 32 <= len {
+            for off in [0usize, 8, 16, 24] {
+                let va = _mm256_loadu_si256(a_ptr.add(i + off) as *const __m256i);
+                let vb = _mm256_loadu_si256(b_ptr.add(i + off) as *const __m256i);
+                let vm = _mm256_loadu_si256(mh_ptr.add(i + off) as *const __m256i);
+                let h = _mm256_add_epi32(_mm256_mullo_epi32(va, vx), vb);
+                _mm256_storeu_si256(mh_ptr.add(i + off) as *mut __m256i, _mm256_min_epu32(vm, h));
+            }
+            i += 32;
+        }
+        while i + 8 <= len {
+            let va = _mm256_loadu_si256(a_ptr.add(i) as *const __m256i);
+            let vb = _mm256_loadu_si256(b_ptr.add(i) as *const __m256i);
+            let vm = _mm256_loadu_si256(mh_ptr.add(i) as *const __m256i);
+            let h = _mm256_add_epi32(_mm256_mullo_epi32(va, vx), vb);
+            _mm256_storeu_si256(mh_ptr.add(i) as *mut __m256i, _mm256_min_epu32(vm, h));
+            i += 8;
+        }
+        while i < len {
+            let h = a[i].wrapping_mul(x).wrapping_add(b[i]);
+            min_hashes[i] = min_hashes[i].min(h);
+            i += 1;
         }
     }
 

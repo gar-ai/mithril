@@ -183,7 +183,7 @@ impl LshIndex {
     ///
     /// Returns (num_bands, rows_per_band) with `b * r <= n` that best matches
     /// the target threshold.
-    fn optimize_params(n: usize, t: f64) -> (usize, usize) {
+    pub fn optimize_params(n: usize, t: f64) -> (usize, usize) {
         if n == 0 {
             return (1, 0);
         }
@@ -802,6 +802,113 @@ impl LshIndex {
 
         (uf, candidate_checks, verified_merges)
     }
+
+    /// Hash a single band of `u32` signature values into a well-mixed 64-bit band hash.
+    #[inline(always)]
+    pub fn hash_u32_band(slice: &[u32]) -> u64 {
+        const MULT_A: u64 = 0x9E37_79B9_7F4A_7C15;
+        const MULT_B: u64 = 0xBF58_476D_1CE4_E5B9;
+        let mut h = 0x517C_C1B7_2722_0A95u64 ^ (slice.len() as u64);
+        for &v in slice {
+            h = (h ^ (v as u64)).wrapping_mul(MULT_A);
+        }
+        h ^= h >> 30;
+        h = h.wrapping_mul(MULT_B);
+        h ^ (h >> 27)
+    }
+
+    /// Parallel verified open-addressed LSH clustering over precomputed cache-hot band hashes.
+    ///
+    /// Eliminates both `O(n log n)` band sorting and serial verification:
+    /// - Each band owns an L2-resident flat open-addressed `(tag: u32, first_doc: u32)` table
+    ///   (load factor <= 0.5, zero `HashMap` or per-bucket `Vec` allocations).
+    /// - Candidate verification (`similarity_u32` via 16-lane NEON) runs **in parallel** inside
+    ///   each band thread, with linear-probe fallback past false-positive anchors (up to
+    ///   `MAX_BUCKET_REPS` representatives) so boilerplate and false-positive buckets stay `O(B)`.
+    pub fn cluster_flat_u32_open_addr(
+        flat_sigs: &[u32],
+        doc_band_hashes: &[u64],
+        num_permutations: usize,
+        num_bands: usize,
+        threshold: f64,
+        verify_candidates: bool,
+    ) -> (UnionFind, usize, usize) {
+        if num_permutations == 0 || num_bands == 0 {
+            return (UnionFind::new(0), 0, 0);
+        }
+        let n = flat_sigs.len() / num_permutations;
+        if n <= 1 {
+            return (UnionFind::new(n), 0, 0);
+        }
+        debug_assert_eq!(doc_band_hashes.len(), n * num_bands);
+
+        let table_cap = (n * 2).max(16).next_power_of_two();
+        let mask = table_cap - 1;
+
+        let band_results: Vec<(Vec<(u32, u32)>, usize)> = (0..num_bands)
+            .into_par_iter()
+            .map(|band| {
+                let mut table = vec![(0u32, u32::MAX); table_cap];
+                let mut edges: Vec<(u32, u32)> = Vec::new();
+                let mut checks = 0usize;
+
+                for doc_idx in 0..n {
+                    let h = doc_band_hashes[doc_idx * num_bands + band];
+                    let tag = (h >> 32) as u32;
+                    let mut slot = (h as usize) & mask;
+                    let mut same_tag_fails = 0usize;
+
+                    loop {
+                        let (e_tag, first_doc) = table[slot];
+                        if first_doc == u32::MAX {
+                            table[slot] = (tag, doc_idx as u32);
+                            break;
+                        }
+                        if e_tag == tag {
+                            if !verify_candidates {
+                                edges.push((first_doc, doc_idx as u32));
+                                checks += 1;
+                                break;
+                            }
+                            checks += 1;
+                            let f = first_doc as usize;
+                            let s_first =
+                                &flat_sigs[f * num_permutations..(f + 1) * num_permutations];
+                            let s_doc = &flat_sigs
+                                [doc_idx * num_permutations..(doc_idx + 1) * num_permutations];
+                            if crate::minhash::MinHasher::similarity_u32(s_first, s_doc)
+                                >= threshold
+                            {
+                                edges.push((first_doc, doc_idx as u32));
+                                break;
+                            }
+                            same_tag_fails += 1;
+                            if same_tag_fails >= MAX_BUCKET_REPS {
+                                break;
+                            }
+                        }
+                        slot = (slot + 1) & mask;
+                    }
+                }
+
+                (edges, checks)
+            })
+            .collect();
+
+        let mut uf = UnionFind::new(n);
+        let mut candidate_checks = 0usize;
+        let mut verified_merges = 0usize;
+        for (edges, checks) in band_results {
+            candidate_checks += checks;
+            for (a, b) in edges {
+                if uf.union(a as usize, b as usize) {
+                    verified_merges += 1;
+                }
+            }
+        }
+
+        (uf, candidate_checks, verified_merges)
+    }
 }
 
 #[cfg(test)]
@@ -1129,5 +1236,87 @@ mod tests {
                 "Expected 20-doc boilerplate cluster for n={n}"
             );
         }
+    }
+
+    #[test]
+    fn test_cluster_flat_u32_open_addr_parity_and_fp_anchor() {
+        let hasher = MinHasher::new(128);
+        let threshold = 0.85;
+        let (num_bands, rows_per_band) = LshIndex::optimize_params(128, threshold);
+        let n = 500usize;
+
+        let boilerplate =
+            "Cookie notice privacy policy terms of service copyright all rights reserved";
+        let near_a =
+            "Machine learning models benefit significantly from large scale training data deduplication";
+        let near_b =
+            "Machine learning models benefit significantly from large scale training data deduplication today";
+
+        let mut flat_sigs = vec![0u32; n * 128];
+        let mut doc_band_hashes = vec![0u64; n * num_bands];
+        let mut sigs_ref = Vec::with_capacity(n);
+
+        for i in 0..n {
+            let text_owned;
+            let text: &str = if i < 25 {
+                boilerplate
+            } else if i == 25 || i == 26 {
+                near_a
+            } else if i == 27 {
+                near_b
+            } else {
+                text_owned = format!("Unique open_addr doc {i} alpha_{} beta_{}", i * 11, i * 17);
+                &text_owned
+            };
+            let sig_slot = &mut flat_sigs[i * 128..(i + 1) * 128];
+            hasher.signature_u32_into(text, sig_slot);
+            for b in 0..num_bands {
+                let s = b * rows_per_band;
+                doc_band_hashes[i * num_bands + b] =
+                    LshIndex::hash_u32_band(&sig_slot[s..s + rows_per_band]);
+            }
+            sigs_ref.push(hasher.signature_from_text(text));
+        }
+
+        let (mut oa_uf, _, _) = LshIndex::cluster_flat_u32_open_addr(
+            &flat_sigs,
+            &doc_band_hashes,
+            128,
+            num_bands,
+            threshold,
+            true,
+        );
+        let (mut radix_uf, _, _) =
+            LshIndex::cluster_signatures_radix(&sigs_ref, 128, threshold, true, |a, b| {
+                MinHasher::similarity(&sigs_ref[a], &sigs_ref[b]) >= threshold
+            });
+
+        let mut oa_sets: Vec<Vec<usize>> = oa_uf.duplicate_clusters().into_values().collect();
+        oa_sets.sort();
+        let mut radix_sets: Vec<Vec<usize>> =
+            radix_uf.duplicate_clusters().into_values().collect();
+        radix_sets.sort();
+        assert_eq!(oa_sets, radix_sets);
+        assert!(oa_sets.iter().any(|c| c.len() == 25));
+
+        // Synthetic false-positive anchor test: doc 0 shares band 0 hash with docs 1..20
+        // but has 0% similarity on remaining rows; docs 1..20 must still cluster!
+        let mut fp_sigs = vec![0u32; 20 * 4];
+        let mut fp_bh = vec![0u64; 20 * 2];
+        fp_sigs[0..4].copy_from_slice(&[100, 200, 999, 888]);
+        for i in 1..20 {
+            fp_sigs[i * 4..(i + 1) * 4].copy_from_slice(&[100, 200, 111, 222]);
+        }
+        for i in 0..20 {
+            fp_bh[i * 2] = LshIndex::hash_u32_band(&fp_sigs[i * 4..i * 4 + 2]);
+            fp_bh[i * 2 + 1] = LshIndex::hash_u32_band(&fp_sigs[i * 4 + 2..i * 4 + 4]);
+        }
+        let (mut fp_uf, _, _) =
+            LshIndex::cluster_flat_u32_open_addr(&fp_sigs, &fp_bh, 4, 2, 0.85, true);
+        let fp_clusters = fp_uf.duplicate_clusters();
+        assert_eq!(fp_clusters.len(), 1);
+        let members = fp_clusters.values().next().unwrap();
+        assert_eq!(members.len(), 19);
+        assert!(!members.contains(&0));
     }
 }
