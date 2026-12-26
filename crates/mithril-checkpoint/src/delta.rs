@@ -78,6 +78,9 @@ const MDF2_MODE_EXP_RICE_TRAJ_HALF: u8 = 5;
 /// `MDF2` v2 mode tag: 2-step linear trajectory (`alpha = 1.0`) Exponent-Conditioned Rice + rANS.
 const MDF2_MODE_EXP_RICE_TRAJ_FULL: u8 = 6;
 
+/// `MDF2` v2 mode tag: 2-step optimal `alpha/8` trajectory (`flags = alpha_num in {0,2,4,6,7,8}`).
+const MDF2_MODE_EXP_RICE_TRAJ_ALPHA: u8 = 7;
+
 /// `MDF2` chunk flag: quotient/exponent stream is 4-way rANS compressed.
 const MDF2_CHUNK_FLAG_Q_RANS: u32 = 0x8000_0000;
 
@@ -791,7 +794,7 @@ pub fn compress_structured_delta(
             {
                 if entropy_bypass && current.len() >= 4096 {
                     if let Some(k_table) =
-                        choose_exp_rice_u16(current, prev, None, dtype, FRAME_MODE_ORDERED_ZIGZAG)
+                        choose_exp_rice_u16(current, prev, None, dtype, 0)
                     {
                         return compress_exp_rice_u16(
                             current,
@@ -799,6 +802,7 @@ pub fn compress_structured_delta(
                             None,
                             dtype,
                             MDF2_MODE_EXP_RICE_1STEP,
+                            0,
                             &k_table,
                         );
                     }
@@ -811,13 +815,14 @@ pub fn compress_structured_delta(
             (DeltaEncoding::FloatOrderedZigZag, DType::Float32) if current.len() % 4 == 0 => {
                 if entropy_bypass && current.len() >= 4096 {
                     if let Some(k_table) =
-                        choose_exp_rice_u32(current, prev, None, FRAME_MODE_ORDERED_ZIGZAG)
+                        choose_exp_rice_u32(current, prev, None, 0)
                     {
                         return compress_exp_rice_u32(
                             current,
                             prev,
                             None,
                             MDF2_MODE_EXP_RICE_1STEP,
+                            0,
                             &k_table,
                         );
                     }
@@ -889,60 +894,62 @@ pub fn compress_structured_trajectory(
 
     let (mode_tag, planes): (u8, Vec<Vec<u8>>) = match dtype {
         DType::BFloat16 | DType::Float16 if current.len() % 2 == 0 => {
-            let mode = select_trajectory_mode_u16(current, previous, p2);
+            let alpha_num = select_trajectory_alpha_u16(current, previous, p2);
             if entropy_bypass && current.len() >= 4096 {
                 if let Some(k_table) =
-                    choose_exp_rice_u16(current, previous, Some(p2), dtype, mode)
+                    choose_exp_rice_u16(current, previous, Some(p2), dtype, alpha_num)
                 {
-                    let mdf2_mode = match mode {
-                        FRAME_MODE_TRAJECTORY_HALF => MDF2_MODE_EXP_RICE_TRAJ_HALF,
-                        FRAME_MODE_TRAJECTORY_FULL => MDF2_MODE_EXP_RICE_TRAJ_FULL,
-                        _ => MDF2_MODE_EXP_RICE_1STEP,
+                    let (mdf2_mode, alpha_flag) = if alpha_num == 0 {
+                        (MDF2_MODE_EXP_RICE_1STEP, 0)
+                    } else {
+                        (MDF2_MODE_EXP_RICE_TRAJ_ALPHA, alpha_num)
                     };
                     return compress_exp_rice_u16(
-                        current, previous, Some(p2), dtype, mdf2_mode, &k_table,
+                        current, previous, Some(p2), dtype, mdf2_mode, alpha_flag, &k_table,
                     );
                 }
             }
-            match mode {
-                FRAME_MODE_TRAJECTORY_HALF => (
-                    mode,
-                    fused_trajectory_planes_u16(current, previous, p2, false),
-                ),
-                FRAME_MODE_TRAJECTORY_FULL => (
-                    mode,
-                    fused_trajectory_planes_u16(current, previous, p2, true),
-                ),
-                _ => (
+            match alpha_num {
+                0 => (
                     FRAME_MODE_ORDERED_ZIGZAG,
                     fused_ordered_zigzag_planes_u16(current, previous),
+                ),
+                2 | 4 => (
+                    FRAME_MODE_TRAJECTORY_HALF,
+                    fused_trajectory_planes_u16(current, previous, p2, false),
+                ),
+                _ => (
+                    FRAME_MODE_TRAJECTORY_FULL,
+                    fused_trajectory_planes_u16(current, previous, p2, true),
                 ),
             }
         }
         DType::Float32 if current.len() % 4 == 0 => {
-            let mode = select_trajectory_mode_u32(current, previous, p2);
+            let alpha_num = select_trajectory_alpha_u32(current, previous, p2);
             if entropy_bypass && current.len() >= 4096 {
-                if let Some(k_table) = choose_exp_rice_u32(current, previous, Some(p2), mode) {
-                    let mdf2_mode = match mode {
-                        FRAME_MODE_TRAJECTORY_HALF => MDF2_MODE_EXP_RICE_TRAJ_HALF,
-                        FRAME_MODE_TRAJECTORY_FULL => MDF2_MODE_EXP_RICE_TRAJ_FULL,
-                        _ => MDF2_MODE_EXP_RICE_1STEP,
+                if let Some(k_table) = choose_exp_rice_u32(current, previous, Some(p2), alpha_num) {
+                    let (mdf2_mode, alpha_flag) = if alpha_num == 0 {
+                        (MDF2_MODE_EXP_RICE_1STEP, 0)
+                    } else {
+                        (MDF2_MODE_EXP_RICE_TRAJ_ALPHA, alpha_num)
                     };
-                    return compress_exp_rice_u32(current, previous, Some(p2), mdf2_mode, &k_table);
+                    return compress_exp_rice_u32(
+                        current, previous, Some(p2), mdf2_mode, alpha_flag, &k_table,
+                    );
                 }
             }
-            match mode {
-                FRAME_MODE_TRAJECTORY_HALF => (
-                    mode,
-                    fused_trajectory_planes_u32(current, previous, p2, false),
-                ),
-                FRAME_MODE_TRAJECTORY_FULL => (
-                    mode,
-                    fused_trajectory_planes_u32(current, previous, p2, true),
-                ),
-                _ => (
+            match alpha_num {
+                0 => (
                     FRAME_MODE_ORDERED_ZIGZAG,
                     fused_ordered_zigzag_planes_u32(current, previous),
+                ),
+                2 | 4 => (
+                    FRAME_MODE_TRAJECTORY_HALF,
+                    fused_trajectory_planes_u32(current, previous, p2, false),
+                ),
+                _ => (
+                    FRAME_MODE_TRAJECTORY_FULL,
+                    fused_trajectory_planes_u32(current, previous, p2, true),
                 ),
             }
         }
@@ -1924,51 +1931,75 @@ fn fused_decode_xor_planes_u32(
 
 // --- 2-step ULPack adaptive trajectory predictor kernels ---
 
-fn select_trajectory_mode_u16(current: &[u8], prev: &[u8], prev2: &[u8]) -> u8 {
+/// Shift-only momentum extrapolation `round(alpha_num / 8 * step)` for `alpha_num in {0,2,4,6,7,8}`.
+#[inline(always)]
+fn apply_alpha_i16(d: i16, alpha_num: u8) -> u16 {
+    let v = match alpha_num {
+        0 => 0,
+        2 => d >> 2,
+        4 => d >> 1,
+        6 => d.wrapping_sub(d >> 2),
+        7 => d.wrapping_sub(d >> 3),
+        _ => d,
+    };
+    v as u16
+}
+
+#[inline(always)]
+fn apply_alpha_i32(d: i32, alpha_num: u8) -> u32 {
+    let v = match alpha_num {
+        0 => 0,
+        2 => d >> 2,
+        4 => d >> 1,
+        6 => d.wrapping_sub(d >> 2),
+        7 => d.wrapping_sub(d >> 3),
+        _ => d,
+    };
+    v as u32
+}
+
+/// Select optimal ULPack momentum coefficient `alpha = alpha_num / 8` from `{0, 1/4, 1/2, 3/4, 7/8, 1}`
+/// minimizing total residual bit-length (exact log2 entropy proxy).
+fn select_trajectory_alpha_u16(current: &[u8], prev: &[u8], prev2: &[u8]) -> u8 {
     let n = current.len() / 2;
     if n == 0 {
-        return FRAME_MODE_ORDERED_ZIGZAG;
+        return 0;
     }
+    const ALPHAS: [u8; 6] = [0, 2, 4, 6, 7, 8];
     let stride = (n / 4096).max(1);
-    let (mut err0, mut err_half, mut err_full) = (0u64, 0u64, 0u64);
+    let mut errs = [0u64; 6];
     let mut idx = 0usize;
     while idx < n {
         let b = idx * 2;
         let oc = float_to_ordered_u16(u16::from_le_bytes([current[b], current[b + 1]]));
         let op1 = float_to_ordered_u16(u16::from_le_bytes([prev[b], prev[b + 1]]));
         let op2 = float_to_ordered_u16(u16::from_le_bytes([prev2[b], prev2[b + 1]]));
-        let step_prev = op1.wrapping_sub(op2) as i16;
-        let pred_half = op1.wrapping_add((step_prev >> 1) as u16);
-        let pred_full = op1.wrapping_add(step_prev as u16);
-
-        let z0 = zigzag_encode_i16(oc.wrapping_sub(op1) as i16);
-        let zh = zigzag_encode_i16(oc.wrapping_sub(pred_half) as i16);
-        let zf = zigzag_encode_i16(oc.wrapping_sub(pred_full) as i16);
-
-        // Sum bit-lengths (log2 entropy proxy) so near-zero octave-crossing outliers
-        // cannot swamp the true compressed bit cost of the bulk weights.
-        err0 += (16 - z0.leading_zeros()) as u64;
-        err_half += (16 - zh.leading_zeros()) as u64;
-        err_full += (16 - zf.leading_zeros()) as u64;
+        let d = op1.wrapping_sub(op2) as i16;
+        for (slot, &a) in errs.iter_mut().zip(ALPHAS.iter()) {
+            let pred = op1.wrapping_add(apply_alpha_i16(d, a));
+            let z = zigzag_encode_i16(oc.wrapping_sub(pred) as i16);
+            *slot += (16 - z.leading_zeros()) as u64;
+        }
         idx += stride;
     }
 
-    if err_full < err_half && err_full < err0 {
-        FRAME_MODE_TRAJECTORY_FULL
-    } else if err_half < err0 {
-        FRAME_MODE_TRAJECTORY_HALF
-    } else {
-        FRAME_MODE_ORDERED_ZIGZAG
+    let mut best_idx = 0usize;
+    for i in 1..6 {
+        if errs[i] < errs[best_idx] {
+            best_idx = i;
+        }
     }
+    ALPHAS[best_idx]
 }
 
-fn select_trajectory_mode_u32(current: &[u8], prev: &[u8], prev2: &[u8]) -> u8 {
+fn select_trajectory_alpha_u32(current: &[u8], prev: &[u8], prev2: &[u8]) -> u8 {
     let n = current.len() / 4;
     if n == 0 {
-        return FRAME_MODE_ORDERED_ZIGZAG;
+        return 0;
     }
+    const ALPHAS: [u8; 6] = [0, 2, 4, 6, 7, 8];
     let stride = (n / 4096).max(1);
-    let (mut err0, mut err_half, mut err_full) = (0u128, 0u128, 0u128);
+    let mut errs = [0u128; 6];
     let mut idx = 0usize;
     while idx < n {
         let b = idx * 4;
@@ -1990,29 +2021,22 @@ fn select_trajectory_mode_u32(current: &[u8], prev: &[u8], prev2: &[u8]) -> u8 {
             prev2[b + 2],
             prev2[b + 3],
         ]));
-        let step_prev = op1.wrapping_sub(op2) as i32;
-        let pred_half = op1.wrapping_add((step_prev >> 1) as u32);
-        let pred_full = op1.wrapping_add(step_prev as u32);
-
-        let z0 = zigzag_encode_i32(oc.wrapping_sub(op1) as i32);
-        let zh = zigzag_encode_i32(oc.wrapping_sub(pred_half) as i32);
-        let zf = zigzag_encode_i32(oc.wrapping_sub(pred_full) as i32);
-
-        // Sum bit-lengths (log2 entropy proxy) so near-zero octave-crossing outliers
-        // cannot swamp the true compressed bit cost of the bulk weights.
-        err0 += (32 - z0.leading_zeros()) as u128;
-        err_half += (32 - zh.leading_zeros()) as u128;
-        err_full += (32 - zf.leading_zeros()) as u128;
+        let d = op1.wrapping_sub(op2) as i32;
+        for (slot, &a) in errs.iter_mut().zip(ALPHAS.iter()) {
+            let pred = op1.wrapping_add(apply_alpha_i32(d, a));
+            let z = zigzag_encode_i32(oc.wrapping_sub(pred) as i32);
+            *slot += (32 - z.leading_zeros()) as u128;
+        }
         idx += stride;
     }
 
-    if err_full < err_half && err_full < err0 {
-        FRAME_MODE_TRAJECTORY_FULL
-    } else if err_half < err0 {
-        FRAME_MODE_TRAJECTORY_HALF
-    } else {
-        FRAME_MODE_ORDERED_ZIGZAG
+    let mut best_idx = 0usize;
+    for i in 1..6 {
+        if errs[i] < errs[best_idx] {
+            best_idx = i;
+        }
     }
+    ALPHAS[best_idx]
 }
 
 fn fused_trajectory_planes_u16(
@@ -2392,14 +2416,15 @@ fn exp_bucket_u32(bits: u32) -> usize {
     ((bits >> 23) & 0xFF) as usize
 }
 
-/// Extrapolate optimal per-exponent Rice bit-widths `base_k[e]` across all exponents `0..num_exps`
-/// using the exact floating-point ULP scaling law (`k(e) = k(e_obs) + (e_obs - e)`).
-fn build_base_exp_k(
+/// Extrapolate fractional per-exponent Rice bit-widths `base_k_f64[e]` across all exponents
+/// using the exact floating-point ULP scaling law (`k(e) = k(e_obs) + (e_obs - e)`), avoiding
+/// integer `ilog2` truncation quantization error across exponents.
+fn build_base_exp_k_f64(
     sum_z: &[u64],
     cnt: &[u32],
-    max_k: i32,
-    fallback_k: i32,
-) -> Vec<i32> {
+    max_k: f64,
+    fallback_k: f64,
+) -> Vec<f64> {
     let num_exps = cnt.len();
     let mut observed = vec![false; num_exps];
     let mut base_k = vec![fallback_k; num_exps];
@@ -2407,11 +2432,11 @@ fn build_base_exp_k(
 
     for e in 0..num_exps {
         if cnt[e] >= 8 {
-            let mean = sum_z[e] / (cnt[e] as u64);
-            base_k[e] = if mean == 0 {
-                0
+            let mean = (sum_z[e] as f64) / (cnt[e] as f64);
+            base_k[e] = if mean <= 0.5 {
+                0.0
             } else {
-                (mean.ilog2() as i32).min(max_k)
+                mean.log2().min(max_k)
             };
             observed[e] = true;
             any_obs = true;
@@ -2422,7 +2447,6 @@ fn build_base_exp_k(
         return base_k;
     }
 
-    // Extrapolate unobserved exponents from the nearest observed exponent
     for e in 0..num_exps {
         if observed[e] {
             continue;
@@ -2438,26 +2462,22 @@ fn build_base_exp_k(
                 }
             }
         }
-        base_k[e] = (base_k[best_obs] + (best_obs as i32 - e as i32)).clamp(0, max_k);
+        base_k[e] = (base_k[best_obs] + (best_obs as f64 - e as f64)).clamp(0.0, max_k);
     }
     base_k
 }
 
 /// Choose optimal per-exponent Rice bit-width table `k_table` for 16-bit floats (BF16 / FP16).
-///
-/// Conditions `k` on the prior weight's exponent `e_prev` (known to both encoder and decoder),
-/// normalizing out the `2^{-e_prev}` ULP scaling factor so `q = z >> k(e_prev)` has a tight,
-/// exponent-invariant distribution coded at the Shannon limit by 4-way rANS.
 fn choose_exp_rice_u16(
     current: &[u8],
     prev: &[u8],
     prev2: Option<&[u8]>,
     dtype: DType,
-    mode: u8,
+    alpha_num: u8,
 ) -> Option<Vec<u8>> {
     let n = current.len() / 2;
     let num_exps = if dtype == DType::Float16 { 32 } else { 256 };
-    let max_k = 12i32;
+    let max_k = 12.0f64;
     let stride = (n / 8192).max(1);
     let mut samples: Vec<(u8, u16)> = Vec::with_capacity(8192);
     let mut sum_z = vec![0u64; num_exps];
@@ -2472,14 +2492,10 @@ fn choose_exp_rice_u16(
         let exp = exp_bucket_u16(p1_bits, dtype);
         let oc = float_to_ordered_u16(u16::from_le_bytes([current[b], current[b + 1]]));
         let op1 = float_to_ordered_u16(p1_bits);
-        let pred = match (mode, prev2) {
-            (FRAME_MODE_TRAJECTORY_HALF, Some(p2)) => {
+        let pred = match (alpha_num, prev2) {
+            (a, Some(p2)) if a > 0 => {
                 let op2 = float_to_ordered_u16(u16::from_le_bytes([p2[b], p2[b + 1]]));
-                op1.wrapping_add(((op1.wrapping_sub(op2) as i16) >> 1) as u16)
-            }
-            (FRAME_MODE_TRAJECTORY_FULL, Some(p2)) => {
-                let op2 = float_to_ordered_u16(u16::from_le_bytes([p2[b], p2[b + 1]]));
-                op1.wrapping_add(op1.wrapping_sub(op2))
+                op1.wrapping_add(apply_alpha_i16(op1.wrapping_sub(op2) as i16, a))
             }
             _ => op1,
         };
@@ -2496,12 +2512,10 @@ fn choose_exp_rice_u16(
 
     let total = samples.len();
     if total == 0 || zeros * 10 > total * 7 {
-        // Keep MDF1 zstd RLE for sparse checkpoints (>70% unchanged weights)
         return None;
     }
     let total_f = total as f64;
 
-    // Estimate MDF1 byte-plane cost (accounting for entropy bypass -> 8.0 bits)
     let mut hi_cnt = [0u32; 256];
     let mut lo_cnt = [0u32; 256];
     for &(_, z) in &samples {
@@ -2513,13 +2527,13 @@ fn choose_exp_rice_u16(
     let mdf1_cost = (if h_hi > DEFAULT_ENTROPY_BYPASS_THRESHOLD { 8.0 } else { h_hi })
         + (if h_lo > DEFAULT_ENTROPY_BYPASS_THRESHOLD { 8.0 } else { h_lo });
 
-    let mean_all = total_z / (total as u64);
-    let fallback_k = if mean_all == 0 {
-        0
+    let mean_all = (total_z as f64) / total_f;
+    let fallback_k = if mean_all <= 0.5 {
+        0.0
     } else {
-        (mean_all.ilog2() as i32).min(max_k)
+        mean_all.log2().min(max_k)
     };
-    let base_k = build_base_exp_k(&sum_z, &exp_cnt, max_k, fallback_k);
+    let base_k = build_base_exp_k_f64(&sum_z, &exp_cnt, max_k, fallback_k);
 
     let mut best_table: Option<Vec<u8>> = None;
     let mut best_cost = mdf1_cost - 0.12;
@@ -2544,11 +2558,12 @@ fn choose_exp_rice_u16(
             + (ovf as f64) / total_f * 16.0
     };
 
-    // 1. Exponent-conditioned candidates with bias sweep around log2(mean_z[e])
-    for bias in -4i32..=1i32 {
+    // 1. Fractional-bias sweep (-3.5..=+1.0 in 0.25 steps) around exact log2(mean_z[e])
+    for step in -14i32..=4i32 {
+        let bias = (step as f64) * 0.25;
         let cand: Vec<u8> = base_k
             .iter()
-            .map(|&bk| (bk + bias).clamp(0, max_k) as u8)
+            .map(|&bk| (bk + bias).round().clamp(0.0, max_k) as u8)
             .collect();
         let cost = eval_candidate(&cand);
         if cost < best_cost {
@@ -2575,11 +2590,11 @@ fn choose_exp_rice_u32(
     current: &[u8],
     prev: &[u8],
     prev2: Option<&[u8]>,
-    mode: u8,
+    alpha_num: u8,
 ) -> Option<Vec<u8>> {
     let n = current.len() / 4;
     let num_exps = 256usize;
-    let max_k = 24i32;
+    let max_k = 24.0f64;
     let stride = (n / 8192).max(1);
     let mut samples: Vec<(u8, u32)> = Vec::with_capacity(8192);
     let mut sum_z = vec![0u64; num_exps];
@@ -2599,24 +2614,15 @@ fn choose_exp_rice_u32(
             current[b + 3],
         ]));
         let op1 = float_to_ordered_u32(p1_bits);
-        let pred = match (mode, prev2) {
-            (FRAME_MODE_TRAJECTORY_HALF, Some(p2)) => {
+        let pred = match (alpha_num, prev2) {
+            (a, Some(p2)) if a > 0 => {
                 let op2 = float_to_ordered_u32(u32::from_le_bytes([
                     p2[b],
                     p2[b + 1],
                     p2[b + 2],
                     p2[b + 3],
                 ]));
-                op1.wrapping_add(((op1.wrapping_sub(op2) as i32) >> 1) as u32)
-            }
-            (FRAME_MODE_TRAJECTORY_FULL, Some(p2)) => {
-                let op2 = float_to_ordered_u32(u32::from_le_bytes([
-                    p2[b],
-                    p2[b + 1],
-                    p2[b + 2],
-                    p2[b + 3],
-                ]));
-                op1.wrapping_add(op1.wrapping_sub(op2))
+                op1.wrapping_add(apply_alpha_i32(op1.wrapping_sub(op2) as i32, a))
             }
             _ => op1,
         };
@@ -2657,13 +2663,13 @@ fn choose_exp_rice_u32(
         })
         .sum();
 
-    let mean_all = total_z / (total as u64);
-    let fallback_k = if mean_all == 0 {
-        0
+    let mean_all = (total_z as f64) / total_f;
+    let fallback_k = if mean_all <= 0.5 {
+        0.0
     } else {
-        (mean_all.ilog2() as i32).min(max_k)
+        mean_all.log2().min(max_k)
     };
-    let base_k = build_base_exp_k(&sum_z, &exp_cnt, max_k, fallback_k);
+    let base_k = build_base_exp_k_f64(&sum_z, &exp_cnt, max_k, fallback_k);
 
     let mut best_table: Option<Vec<u8>> = None;
     let mut best_cost = mdf1_cost - 0.12;
@@ -2688,10 +2694,11 @@ fn choose_exp_rice_u32(
             + (ovf as f64) / total_f * 32.0
     };
 
-    for bias in -4i32..=1i32 {
+    for step in -14i32..=4i32 {
+        let bias = (step as f64) * 0.25;
         let cand: Vec<u8> = base_k
             .iter()
-            .map(|&bk| (bk + bias).clamp(0, max_k) as u8)
+            .map(|&bk| (bk + bias).round().clamp(0.0, max_k) as u8)
             .collect();
         let cost = eval_candidate(&cand);
         if cost < best_cost {
@@ -2715,6 +2722,7 @@ fn choose_exp_rice_u32(
 /// Assemble an `MDF2` v2 chunk-parallel frame from header metadata, `k_table`, and encoded chunks.
 fn assemble_mdf2_v2_frame(
     mode_tag: u8,
+    flags: u8,
     k_table: &[u8],
     chunks: Vec<Vec<u8>>,
 ) -> Result<Vec<u8>> {
@@ -2732,7 +2740,7 @@ fn assemble_mdf2_v2_frame(
     out.push(MDF2_VERSION_EXP_RICE);
     out.push(mode_tag);
     out.push(table_len_byte);
-    out.push(0); // reserved flags
+    out.push(flags);
     out.extend_from_slice(&(MDF2_V2_CHUNK_ELEMS as u32).to_le_bytes());
     out.extend_from_slice(&(num_chunks as u32).to_le_bytes());
     out.extend_from_slice(k_table);
@@ -2844,16 +2852,17 @@ fn compress_fp16_rans_standalone(data: &[u8]) -> Option<Vec<u8>> {
     } else {
         (0..num_chunks).map(encode_chunk).collect()
     };
-    assemble_mdf2_v2_frame(MDF2_MODE_FP16_STANDALONE, &[11u8], chunks.ok()?).ok()
+    assemble_mdf2_v2_frame(MDF2_MODE_FP16_STANDALONE, 0, &[11u8], chunks.ok()?).ok()
 }
 
-/// Chunk-parallel Exponent-Conditioned Variable-k Rice-Split + 4-way rANS encoder for BF16/FP16.
+/// Chunk-parallel Exponent-Conditioned Variable-k Rice-Split + 8-way rANS encoder for BF16/FP16.
 fn compress_exp_rice_u16(
     current: &[u8],
     prev: &[u8],
     prev2: Option<&[u8]>,
     dtype: DType,
     mdf2_mode: u8,
+    alpha_flag: u8,
     k_table: &[u8],
 ) -> Result<Vec<u8>> {
     let n = current.len() / 2;
@@ -2889,6 +2898,10 @@ fn compress_exp_rice_u16(
             let oc = float_to_ordered_u16(u16::from_le_bytes([cur_s[off], cur_s[off + 1]]));
             let op1 = float_to_ordered_u16(p1_bits);
             let pred = match (mdf2_mode, p2_s) {
+                (MDF2_MODE_EXP_RICE_TRAJ_ALPHA, Some(p2)) if alpha_flag > 0 => {
+                    let op2 = float_to_ordered_u16(u16::from_le_bytes([p2[off], p2[off + 1]]));
+                    op1.wrapping_add(apply_alpha_i16(op1.wrapping_sub(op2) as i16, alpha_flag))
+                }
                 (MDF2_MODE_EXP_RICE_TRAJ_HALF, Some(p2)) => {
                     let op2 = float_to_ordered_u16(u16::from_le_bytes([p2[off], p2[off + 1]]));
                     op1.wrapping_add(((op1.wrapping_sub(op2) as i16) >> 1) as u16)
@@ -2933,15 +2946,16 @@ fn compress_exp_rice_u16(
     } else {
         (0..num_chunks).map(encode_chunk).collect()
     };
-    assemble_mdf2_v2_frame(mdf2_mode, k_table, chunks?)
+    assemble_mdf2_v2_frame(mdf2_mode, alpha_flag, k_table, chunks?)
 }
 
-/// Chunk-parallel Exponent-Conditioned Variable-k Rice-Split + 4-way rANS encoder for FP32.
+/// Chunk-parallel Exponent-Conditioned Variable-k Rice-Split + 8-way rANS encoder for FP32.
 fn compress_exp_rice_u32(
     current: &[u8],
     prev: &[u8],
     prev2: Option<&[u8]>,
     mdf2_mode: u8,
+    alpha_flag: u8,
     k_table: &[u8],
 ) -> Result<Vec<u8>> {
     let n = current.len() / 4;
@@ -2978,6 +2992,15 @@ fn compress_exp_rice_u32(
             ]));
             let op1 = float_to_ordered_u32(p1_bits);
             let pred = match (mdf2_mode, p2_s) {
+                (MDF2_MODE_EXP_RICE_TRAJ_ALPHA, Some(p2)) if alpha_flag > 0 => {
+                    let op2 = float_to_ordered_u32(u32::from_le_bytes([
+                        p2[off],
+                        p2[off + 1],
+                        p2[off + 2],
+                        p2[off + 3],
+                    ]));
+                    op1.wrapping_add(apply_alpha_i32(op1.wrapping_sub(op2) as i32, alpha_flag))
+                }
                 (MDF2_MODE_EXP_RICE_TRAJ_HALF, Some(p2)) => {
                     let op2 = float_to_ordered_u32(u32::from_le_bytes([
                         p2[off],
@@ -3032,7 +3055,7 @@ fn compress_exp_rice_u32(
     } else {
         (0..num_chunks).map(encode_chunk).collect()
     };
-    assemble_mdf2_v2_frame(mdf2_mode, k_table, chunks?)
+    assemble_mdf2_v2_frame(mdf2_mode, alpha_flag, k_table, chunks?)
 }
 
 /// Decompress an `MDF2` v2 chunk-parallel Exponent-Conditioned Rice+rANS or FP16-rANS frame.
@@ -3049,6 +3072,7 @@ fn decompress_mdf2_v2_frame(
     } else {
         framed[6] as usize
     };
+    let alpha_flag = framed[7];
     let chunk_elems =
         u32::from_le_bytes([framed[8], framed[9], framed[10], framed[11]]) as usize;
     let num_chunks =
@@ -3221,9 +3245,10 @@ fn decompress_mdf2_v2_frame(
             "Previous checkpoint size mismatch for MDF2 v2".into(),
         ));
     }
-    if (mode_tag == MDF2_MODE_EXP_RICE_TRAJ_HALF || mode_tag == MDF2_MODE_EXP_RICE_TRAJ_FULL)
-        && !prev2.is_some_and(|p2| p2.len() == original_size)
-    {
+    let needs_prev2 = mode_tag == MDF2_MODE_EXP_RICE_TRAJ_HALF
+        || mode_tag == MDF2_MODE_EXP_RICE_TRAJ_FULL
+        || (mode_tag == MDF2_MODE_EXP_RICE_TRAJ_ALPHA && alpha_flag > 0);
+    if needs_prev2 && !prev2.is_some_and(|p2| p2.len() == original_size) {
         return Err(MithrilError::Decompression(
             "Second reference checkpoint (t-2) required for MDF2 v2 trajectory".into(),
         ));
@@ -3328,6 +3353,14 @@ fn decompress_mdf2_v2_frame(
                     let res = zigzag_decode_u16(zz) as u16;
                     let op1 = float_to_ordered_u16(p1_bits);
                     let pred = match (mode_tag, p2_s) {
+                        (MDF2_MODE_EXP_RICE_TRAJ_ALPHA, Some(p2)) if alpha_flag > 0 => {
+                            let op2 =
+                                float_to_ordered_u16(u16::from_le_bytes([p2[off], p2[off + 1]]));
+                            op1.wrapping_add(apply_alpha_i16(
+                                op1.wrapping_sub(op2) as i16,
+                                alpha_flag,
+                            ))
+                        }
                         (MDF2_MODE_EXP_RICE_TRAJ_HALF, Some(p2)) => {
                             let op2 =
                                 float_to_ordered_u16(u16::from_le_bytes([p2[off], p2[off + 1]]));
@@ -3464,6 +3497,18 @@ fn decompress_mdf2_v2_frame(
                     let res = zigzag_decode_u32(zz) as u32;
                     let op1 = float_to_ordered_u32(p1_bits);
                     let pred = match (mode_tag, p2_s) {
+                        (MDF2_MODE_EXP_RICE_TRAJ_ALPHA, Some(p2)) if alpha_flag > 0 => {
+                            let op2 = float_to_ordered_u32(u32::from_le_bytes([
+                                p2[off],
+                                p2[off + 1],
+                                p2[off + 2],
+                                p2[off + 3],
+                            ]));
+                            op1.wrapping_add(apply_alpha_i32(
+                                op1.wrapping_sub(op2) as i32,
+                                alpha_flag,
+                            ))
+                        }
                         (MDF2_MODE_EXP_RICE_TRAJ_HALF, Some(p2)) => {
                             let op2 = float_to_ordered_u32(u32::from_le_bytes([
                                 p2[off],
