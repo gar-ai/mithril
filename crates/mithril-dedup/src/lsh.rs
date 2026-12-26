@@ -845,49 +845,114 @@ impl LshIndex {
         let table_cap = (n * 2).max(16).next_power_of_two();
         let mask = table_cap - 1;
 
+        thread_local! {
+            static OA_TABLE_U32: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+
+        // Compact 4-byte (tag12 | doc20) table for up to 1M docs: 128 KB fits in L1/L2 cache
+        // and reuses thread-local memory with zero per-band OS malloc/free page faults!
+        const COMPACT_DOC_MASK: u32 = 0x000F_FFFF; // 20-bit doc_idx (up to 1,048,575 docs)
+        const COMPACT_EMPTY: u32 = u32::MAX;
+
         let band_results: Vec<(Vec<(u32, u32)>, usize)> = (0..num_bands)
             .into_par_iter()
             .map(|band| {
-                let mut table = vec![(0u32, u32::MAX); table_cap];
                 let mut edges: Vec<(u32, u32)> = Vec::new();
                 let mut checks = 0usize;
 
-                for doc_idx in 0..n {
-                    let h = doc_band_hashes[doc_idx * num_bands + band];
-                    let tag = (h >> 32) as u32;
-                    let mut slot = (h as usize) & mask;
-                    let mut same_tag_fails = 0usize;
+                if n < COMPACT_DOC_MASK as usize {
+                    OA_TABLE_U32.with(|cell| {
+                        let mut table = cell.borrow_mut();
+                        if table.len() < table_cap {
+                            table.resize(table_cap, COMPACT_EMPTY);
+                        }
+                        let tbl = &mut table[..table_cap];
+                        tbl.fill(COMPACT_EMPTY);
 
-                    loop {
-                        let (e_tag, first_doc) = table[slot];
-                        if first_doc == u32::MAX {
-                            table[slot] = (tag, doc_idx as u32);
-                            break;
+                        for doc_idx in 0..n {
+                            let h = doc_band_hashes[doc_idx * num_bands + band];
+                            let tag12 = ((h >> 52) as u32) & 0x0FFF;
+                            // Avoid colliding with COMPACT_EMPTY (0xFFFF_FFFF) since doc_idx <= 0x000F_FFFF
+                            let packed = (tag12 << 20) | (doc_idx as u32);
+                            let mut slot = (h as usize) & mask;
+                            let mut same_hash_fails = 0usize;
+
+                            loop {
+                                let entry = tbl[slot];
+                                if entry == COMPACT_EMPTY {
+                                    tbl[slot] = packed;
+                                    break;
+                                }
+                                if (entry >> 20) == tag12 {
+                                    let first_doc = entry & COMPACT_DOC_MASK;
+                                    if doc_band_hashes[(first_doc as usize) * num_bands + band] == h
+                                    {
+                                        if !verify_candidates {
+                                            edges.push((first_doc, doc_idx as u32));
+                                            checks += 1;
+                                            break;
+                                        }
+                                        checks += 1;
+                                        let f = first_doc as usize;
+                                        let s_first = &flat_sigs
+                                            [f * num_permutations..(f + 1) * num_permutations];
+                                        let s_doc = &flat_sigs[doc_idx * num_permutations
+                                            ..(doc_idx + 1) * num_permutations];
+                                        if crate::minhash::MinHasher::similarity_u32(s_first, s_doc)
+                                            >= threshold
+                                        {
+                                            edges.push((first_doc, doc_idx as u32));
+                                            break;
+                                        }
+                                        same_hash_fails += 1;
+                                        if same_hash_fails >= MAX_BUCKET_REPS {
+                                            break;
+                                        }
+                                    }
+                                }
+                                slot = (slot + 1) & mask;
+                            }
                         }
-                        if e_tag == tag {
-                            if !verify_candidates {
-                                edges.push((first_doc, doc_idx as u32));
+                    });
+                } else {
+                    let mut table = vec![(0u32, u32::MAX); table_cap];
+                    for doc_idx in 0..n {
+                        let h = doc_band_hashes[doc_idx * num_bands + band];
+                        let tag = (h >> 32) as u32;
+                        let mut slot = (h as usize) & mask;
+                        let mut same_tag_fails = 0usize;
+
+                        loop {
+                            let (e_tag, first_doc) = table[slot];
+                            if first_doc == u32::MAX {
+                                table[slot] = (tag, doc_idx as u32);
+                                break;
+                            }
+                            if e_tag == tag {
+                                if !verify_candidates {
+                                    edges.push((first_doc, doc_idx as u32));
+                                    checks += 1;
+                                    break;
+                                }
                                 checks += 1;
-                                break;
+                                let f = first_doc as usize;
+                                let s_first =
+                                    &flat_sigs[f * num_permutations..(f + 1) * num_permutations];
+                                let s_doc = &flat_sigs
+                                    [doc_idx * num_permutations..(doc_idx + 1) * num_permutations];
+                                if crate::minhash::MinHasher::similarity_u32(s_first, s_doc)
+                                    >= threshold
+                                {
+                                    edges.push((first_doc, doc_idx as u32));
+                                    break;
+                                }
+                                same_tag_fails += 1;
+                                if same_tag_fails >= MAX_BUCKET_REPS {
+                                    break;
+                                }
                             }
-                            checks += 1;
-                            let f = first_doc as usize;
-                            let s_first =
-                                &flat_sigs[f * num_permutations..(f + 1) * num_permutations];
-                            let s_doc = &flat_sigs
-                                [doc_idx * num_permutations..(doc_idx + 1) * num_permutations];
-                            if crate::minhash::MinHasher::similarity_u32(s_first, s_doc)
-                                >= threshold
-                            {
-                                edges.push((first_doc, doc_idx as u32));
-                                break;
-                            }
-                            same_tag_fails += 1;
-                            if same_tag_fails >= MAX_BUCKET_REPS {
-                                break;
-                            }
+                            slot = (slot + 1) & mask;
                         }
-                        slot = (slot + 1) & mask;
                     }
                 }
 

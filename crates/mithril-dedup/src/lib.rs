@@ -197,16 +197,17 @@ impl Deduplicator {
         let k = self.config.num_permutations;
         let (mut uf, candidate_count, verified_count) =
             if self.config.strategy == MinHashStrategy::SimdLinear && k > 0 && !texts.is_empty() {
-                // Single contiguous flat u32 matrix + fused L1-hot band hashing
+                // Single contiguous flat u32 matrix (pre-filled with u32::MAX, no double-write)
+                // + fused L1-hot band hashing
                 let (num_bands, rows_per_band) = LshIndex::optimize_params(k, threshold);
-                let mut flat_sigs = vec![0u32; texts.len() * k];
+                let mut flat_sigs = vec![u32::MAX; texts.len() * k];
                 let mut doc_band_hashes = vec![0u64; texts.len() * num_bands];
                 flat_sigs
                     .par_chunks_exact_mut(k)
                     .zip(doc_band_hashes.par_chunks_exact_mut(num_bands))
                     .zip(texts.par_iter())
                     .for_each(|((slot, bh_slot), text)| {
-                        self.hasher.signature_u32_into(text, slot);
+                        self.hasher.signature_u32_into_preinit(text, slot);
                         for (b, bh_out) in bh_slot.iter_mut().enumerate() {
                             let s = b * rows_per_band;
                             *bh_out = LshIndex::hash_u32_band(&slot[s..s + rows_per_band]);
@@ -240,29 +241,32 @@ impl Deduplicator {
         let clusters = uf.duplicate_clusters();
         let cluster_count = clusters.len();
 
-        // Determine which documents to keep and remove
-        let mut keep_indices = Vec::with_capacity(texts.len());
-        let mut remove_indices = Vec::new();
-        let mut cluster_map: HashMap<usize, Vec<usize>> = HashMap::with_capacity(cluster_count);
+        let (keep_indices, remove_indices, cluster_map) = if cluster_count == 0 {
+            ((0..texts.len()).collect(), Vec::new(), HashMap::new())
+        } else {
+            let mut keep = Vec::with_capacity(texts.len());
+            let mut remove = Vec::new();
+            let mut cmap: HashMap<usize, Vec<usize>> = HashMap::with_capacity(cluster_count);
 
-        let mut is_removed = vec![false; texts.len()];
-        for (_, mut members) in clusters {
-            let representative = members[0];
-            let duplicates = members.split_off(1);
-            for &dup in &duplicates {
-                is_removed[dup] = true;
+            let mut is_removed = vec![false; texts.len()];
+            for (_, mut members) in clusters {
+                let representative = members[0];
+                let duplicates = members.split_off(1);
+                for &dup in &duplicates {
+                    is_removed[dup] = true;
+                }
+                remove.extend_from_slice(&duplicates);
+                cmap.insert(representative, duplicates);
             }
-            remove_indices.extend_from_slice(&duplicates);
-            cluster_map.insert(representative, duplicates);
-        }
 
-        for (i, &removed) in is_removed.iter().enumerate() {
-            if !removed {
-                keep_indices.push(i);
+            for (i, &removed) in is_removed.iter().enumerate() {
+                if !removed {
+                    keep.push(i);
+                }
             }
-        }
-
-        remove_indices.sort_unstable();
+            remove.sort_unstable();
+            (keep, remove, cmap)
+        };
         let duplicate_count = remove_indices.len();
 
         let elapsed = start.elapsed().as_secs_f64();

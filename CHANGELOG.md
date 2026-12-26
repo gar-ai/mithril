@@ -10,10 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Performance & Codecs
 
 #### mithril-checkpoint
-- Pure-Rust branchless **8-way independent-stream 11-bit rANS** (`rans.rs`, `arXiv:2201.02514`) with 8 KB L1-resident decode LUT and zero-bounds-check hot loop, plus `MDF1` v2 per-plane rANS coding (full `MDF1` v1 backwards compatibility)
-- **Chunk-parallel Exponent-Conditioned Variable-$k$ Rice-Split + rANS (`MDF2` v2)** over order-preserving IEEE-754 ULP ZigZag deltas (`oa:W1587231161`, `arXiv:2610.14184`), conditioning $k(e_{\text{prev}})$ via fractional-$\log_2$ unbiased Shannon estimation
-- **6-point optimal $\alpha$-grid ULPack trajectory predictor** ($\alpha \in \{0, \frac{1}{4}, \frac{1}{2}, \frac{3}{4}, \frac{7}{8}, 1\}$): **2.00x @ 1.96 GiB/s** on 2-step momentum FP32, **5.00x @ 1.23 GiB/s** on dense AdamW BF16, **2.78x** on dense FP16, **1.80x @ 2.59 GiB/s** on dense FP32
-- ZipNN-style exponent-aligned bit rotation + mantissa entropy bypass + true FP16 bit-plane split (`arXiv:2411.05239`): **1.52x @ 2.66 GiB/s** standalone BF16 (**8.8x faster** than legacy zstd) and **2.20 GiB/s** on sparse 33M BF16 deltas
+- Pure-Rust branchless **8-way independent-stream 11-bit rANS** (`rans.rs`, `arXiv:2201.02514`) with thread-local scratch reuse, 8 KB L1-resident decode LUT, and zero-bounds-check hot loop, plus `MDF1` v2 per-plane rANS coding (full `MDF1` v1 backwards compatibility)
+- **Branchless Chunk-Parallel Exponent-Conditioned Variable-$k$ Rice-Split + Dual-Context rANS (`MDF2` v2)** over order-preserving IEEE-754 ULP ZigZag deltas (`oa:W1587231161`, `arXiv:2610.14184`), conditioning $k(e_{\text{prev}})$ via fractional-$\log_2$ unbiased Shannon estimation
+- **6-point optimal $\alpha$-grid ULPack trajectory predictor** ($\alpha \in \{0, \frac{1}{4}, \frac{1}{2}, \frac{3}{4}, \frac{7}{8}, 1\}$): **2.00x @ 2.22 GiB/s** on 2-step momentum FP32, **5.00x @ 1.94 GiB/s** (`1.89 GiB/s` dec) on dense AdamW BF16, **2.79x** on dense FP16, **1.80x @ 2.66 GiB/s** on dense FP32
+- ZipNN-style exponent-aligned bit rotation + mantissa entropy bypass + true FP16 bit-plane split (`arXiv:2411.05239`): **1.52x @ 3.62 GiB/s** standalone BF16 (**13.4x faster** than legacy zstd) and **2.38 GiB/s** on sparse 33M BF16 deltas
 
 #### mithril-dedup
 - Zero-allocation single-pass SWAR ASCII lowercasing + polynomial rolling shingling

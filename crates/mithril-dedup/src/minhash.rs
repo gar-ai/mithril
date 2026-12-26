@@ -118,12 +118,18 @@ fn for_each_word_bytes<F: FnMut(&[u8])>(text: &str, mut f: F) {
     let len = bytes.len();
     let mut i = 0usize;
     while i < len {
-        while i < len && bytes[i].is_ascii_whitespace() {
+        while i < len && bytes[i] <= b' ' && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
         let start = i;
         while i < len {
             let b = bytes[i];
+            // Single unsigned range check covers all printable ASCII (`0x21..=0x7F`):
+            // true on ~85% of bytes in 2 instructions (SUB + CMP).
+            if b.wrapping_sub(33) < 95 {
+                i += 1;
+                continue;
+            }
             if b >= 0x80 {
                 // Every byte before `start` was pure ASCII, so `start` is a valid UTF-8 boundary.
                 let normalized = text[start..].to_lowercase();
@@ -850,6 +856,15 @@ impl MinHasher {
     pub fn signature_u32_into(&self, text: &str, out: &mut [u32]) {
         debug_assert_eq!(out.len(), self.num_permutations);
         out.fill(u32::MAX);
+        self.for_each_shingle(text, |token| {
+            self.update_linear(out, token);
+        });
+    }
+
+    /// Same as [`Self::signature_u32_into`], assuming `out` is already filled with `u32::MAX`.
+    #[inline]
+    pub fn signature_u32_into_preinit(&self, text: &str, out: &mut [u32]) {
+        debug_assert_eq!(out.len(), self.num_permutations);
         self.for_each_shingle(text, |token| {
             self.update_linear(out, token);
         });
