@@ -16,6 +16,13 @@
 //! - Full backwards compatibility with `TAG_RANS4` (4-way 12-bit rANS) frames.
 
 use mithril_core::{MithrilError, Result};
+use std::cell::RefCell;
+
+thread_local! {
+    /// Reusable per-worker scratch buffer for 8-way rANS renormalization words,
+    /// avoiding repeated `calloc`/`free` OS page faults across parallel chunks.
+    static RANS8_SCRATCH: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+}
 
 const RANS4_PROB_BITS: u32 = 12;
 const RANS4_PROB_SCALE: u32 = 1 << RANS4_PROB_BITS; // 4096
@@ -179,113 +186,119 @@ fn compress_rans8(data: &[u8], counts: &[u32; 256], active: usize) -> Vec<u8> {
     debug_assert_eq!(cum, RANS8_PROB_SCALE);
 
     let lane_cap = n.div_ceil(8) + 2;
-    let mut all_words = vec![0u16; lane_cap * 8];
-    let (w0, rest) = all_words.split_at_mut(lane_cap);
-    let (w1, rest) = rest.split_at_mut(lane_cap);
-    let (w2, rest) = rest.split_at_mut(lane_cap);
-    let (w3, rest) = rest.split_at_mut(lane_cap);
-    let (w4, rest) = rest.split_at_mut(lane_cap);
-    let (w5, rest) = rest.split_at_mut(lane_cap);
-    let (w6, w7) = rest.split_at_mut(lane_cap);
-
-    let mut l0 = 0usize;
-    let mut l1 = 0usize;
-    let mut l2 = 0usize;
-    let mut l3 = 0usize;
-    let mut l4 = 0usize;
-    let mut l5 = 0usize;
-    let mut l6 = 0usize;
-    let mut l7 = 0usize;
-
-    let mut s0 = RANS_L;
-    let mut s1 = RANS_L;
-    let mut s2 = RANS_L;
-    let mut s3 = RANS_L;
-    let mut s4 = RANS_L;
-    let mut s5 = RANS_L;
-    let mut s6 = RANS_L;
-    let mut s7 = RANS_L;
-
-    let tail = n & 7;
-    let aligned_end = n - tail;
-    for i in (aligned_end..n).rev() {
-        let sym = &enc_table[data[i] as usize];
-        match i & 7 {
-            0 => rans_enc_put(&mut s0, sym, w0, &mut l0, RANS8_PROB_BITS),
-            1 => rans_enc_put(&mut s1, sym, w1, &mut l1, RANS8_PROB_BITS),
-            2 => rans_enc_put(&mut s2, sym, w2, &mut l2, RANS8_PROB_BITS),
-            3 => rans_enc_put(&mut s3, sym, w3, &mut l3, RANS8_PROB_BITS),
-            4 => rans_enc_put(&mut s4, sym, w4, &mut l4, RANS8_PROB_BITS),
-            5 => rans_enc_put(&mut s5, sym, w5, &mut l5, RANS8_PROB_BITS),
-            6 => rans_enc_put(&mut s6, sym, w6, &mut l6, RANS8_PROB_BITS),
-            _ => rans_enc_put(&mut s7, sym, w7, &mut l7, RANS8_PROB_BITS),
+    let needed_words = lane_cap * 8;
+    RANS8_SCRATCH.with(|cell| {
+        let mut all_words = cell.borrow_mut();
+        if all_words.len() < needed_words {
+            all_words.resize(needed_words, 0);
         }
-    }
+        let (w0, rest) = all_words[..needed_words].split_at_mut(lane_cap);
+        let (w1, rest) = rest.split_at_mut(lane_cap);
+        let (w2, rest) = rest.split_at_mut(lane_cap);
+        let (w3, rest) = rest.split_at_mut(lane_cap);
+        let (w4, rest) = rest.split_at_mut(lane_cap);
+        let (w5, rest) = rest.split_at_mut(lane_cap);
+        let (w6, w7) = rest.split_at_mut(lane_cap);
 
-    // 8-way fully independent encode loop: zero cross-lane dependencies!
-    let mut i = aligned_end;
-    while i >= 8 {
-        i -= 8;
-        rans_enc_put(&mut s0, &enc_table[data[i] as usize], w0, &mut l0, RANS8_PROB_BITS);
-        rans_enc_put(&mut s1, &enc_table[data[i + 1] as usize], w1, &mut l1, RANS8_PROB_BITS);
-        rans_enc_put(&mut s2, &enc_table[data[i + 2] as usize], w2, &mut l2, RANS8_PROB_BITS);
-        rans_enc_put(&mut s3, &enc_table[data[i + 3] as usize], w3, &mut l3, RANS8_PROB_BITS);
-        rans_enc_put(&mut s4, &enc_table[data[i + 4] as usize], w4, &mut l4, RANS8_PROB_BITS);
-        rans_enc_put(&mut s5, &enc_table[data[i + 5] as usize], w5, &mut l5, RANS8_PROB_BITS);
-        rans_enc_put(&mut s6, &enc_table[data[i + 6] as usize], w6, &mut l6, RANS8_PROB_BITS);
-        rans_enc_put(&mut s7, &enc_table[data[i + 7] as usize], w7, &mut l7, RANS8_PROB_BITS);
-    }
+        let mut l0 = 0usize;
+        let mut l1 = 0usize;
+        let mut l2 = 0usize;
+        let mut l3 = 0usize;
+        let mut l4 = 0usize;
+        let mut l5 = 0usize;
+        let mut l6 = 0usize;
+        let mut l7 = 0usize;
 
-    let states = [s0, s1, s2, s3, s4, s5, s6, s7];
-    let lane_slices: [&[u16]; 8] = [
-        &w0[..l0],
-        &w1[..l1],
-        &w2[..l2],
-        &w3[..l3],
-        &w4[..l4],
-        &w5[..l5],
-        &w6[..l6],
-        &w7[..l7],
-    ];
-    let total_words: usize = lane_slices.iter().map(|s| s.len()).sum();
+        let mut s0 = RANS_L;
+        let mut s1 = RANS_L;
+        let mut s2 = RANS_L;
+        let mut s3 = RANS_L;
+        let mut s4 = RANS_L;
+        let mut s5 = RANS_L;
+        let mut s6 = RANS_L;
+        let mut s7 = RANS_L;
 
-    // Header: [tag:1][active-1:1][active*3][8 states:32][8 lane_byte_lens:32][lane payloads]
-    let header_len = 2 + active * 3 + 32 + 32;
-    let mut out = vec![0u8; header_len + total_words * 2];
-    out[0] = TAG_RANS8;
-    out[1] = (active - 1) as u8;
-    let mut pos = 2usize;
-    for (s, &f) in freqs.iter().enumerate() {
-        if f > 0 {
-            out[pos] = s as u8;
-            let fb = f.to_le_bytes();
-            out[pos + 1] = fb[0];
-            out[pos + 2] = fb[1];
-            pos += 3;
+        let tail = n & 7;
+        let aligned_end = n - tail;
+        for i in (aligned_end..n).rev() {
+            let sym = &enc_table[data[i] as usize];
+            match i & 7 {
+                0 => rans_enc_put(&mut s0, sym, w0, &mut l0, RANS8_PROB_BITS),
+                1 => rans_enc_put(&mut s1, sym, w1, &mut l1, RANS8_PROB_BITS),
+                2 => rans_enc_put(&mut s2, sym, w2, &mut l2, RANS8_PROB_BITS),
+                3 => rans_enc_put(&mut s3, sym, w3, &mut l3, RANS8_PROB_BITS),
+                4 => rans_enc_put(&mut s4, sym, w4, &mut l4, RANS8_PROB_BITS),
+                5 => rans_enc_put(&mut s5, sym, w5, &mut l5, RANS8_PROB_BITS),
+                6 => rans_enc_put(&mut s6, sym, w6, &mut l6, RANS8_PROB_BITS),
+                _ => rans_enc_put(&mut s7, sym, w7, &mut l7, RANS8_PROB_BITS),
+            }
         }
-    }
-    for &s in &states {
-        out[pos..pos + 4].copy_from_slice(&s.to_le_bytes());
-        pos += 4;
-    }
-    for sl in &lane_slices {
-        let byte_len = (sl.len() * 2) as u32;
-        out[pos..pos + 4].copy_from_slice(&byte_len.to_le_bytes());
-        pos += 4;
-    }
-    for sl in &lane_slices {
-        let byte_len = sl.len() * 2;
-        for (dst_w, &w) in out[pos..pos + byte_len]
-            .chunks_exact_mut(2)
-            .zip(sl.iter().rev())
-        {
-            let wb = w.to_le_bytes();
-            dst_w[0] = wb[0];
-            dst_w[1] = wb[1];
+
+        // 8-way fully independent encode loop: zero cross-lane dependencies!
+        let mut i = aligned_end;
+        while i >= 8 {
+            i -= 8;
+            rans_enc_put(&mut s0, &enc_table[data[i] as usize], w0, &mut l0, RANS8_PROB_BITS);
+            rans_enc_put(&mut s1, &enc_table[data[i + 1] as usize], w1, &mut l1, RANS8_PROB_BITS);
+            rans_enc_put(&mut s2, &enc_table[data[i + 2] as usize], w2, &mut l2, RANS8_PROB_BITS);
+            rans_enc_put(&mut s3, &enc_table[data[i + 3] as usize], w3, &mut l3, RANS8_PROB_BITS);
+            rans_enc_put(&mut s4, &enc_table[data[i + 4] as usize], w4, &mut l4, RANS8_PROB_BITS);
+            rans_enc_put(&mut s5, &enc_table[data[i + 5] as usize], w5, &mut l5, RANS8_PROB_BITS);
+            rans_enc_put(&mut s6, &enc_table[data[i + 6] as usize], w6, &mut l6, RANS8_PROB_BITS);
+            rans_enc_put(&mut s7, &enc_table[data[i + 7] as usize], w7, &mut l7, RANS8_PROB_BITS);
         }
-        pos += byte_len;
-    }
-    out
+
+        let states = [s0, s1, s2, s3, s4, s5, s6, s7];
+        let lane_slices: [&[u16]; 8] = [
+            &w0[..l0],
+            &w1[..l1],
+            &w2[..l2],
+            &w3[..l3],
+            &w4[..l4],
+            &w5[..l5],
+            &w6[..l6],
+            &w7[..l7],
+        ];
+        let total_words: usize = lane_slices.iter().map(|s| s.len()).sum();
+
+        // Header: [tag:1][active-1:1][active*3][8 states:32][8 lane_byte_lens:32][lane payloads]
+        let header_len = 2 + active * 3 + 32 + 32;
+        let mut out = vec![0u8; header_len + total_words * 2];
+        out[0] = TAG_RANS8;
+        out[1] = (active - 1) as u8;
+        let mut pos = 2usize;
+        for (s, &f) in freqs.iter().enumerate() {
+            if f > 0 {
+                out[pos] = s as u8;
+                let fb = f.to_le_bytes();
+                out[pos + 1] = fb[0];
+                out[pos + 2] = fb[1];
+                pos += 3;
+            }
+        }
+        for &s in &states {
+            out[pos..pos + 4].copy_from_slice(&s.to_le_bytes());
+            pos += 4;
+        }
+        for sl in &lane_slices {
+            let byte_len = (sl.len() * 2) as u32;
+            out[pos..pos + 4].copy_from_slice(&byte_len.to_le_bytes());
+            pos += 4;
+        }
+        for sl in &lane_slices {
+            let byte_len = sl.len() * 2;
+            for (dst_w, &w) in out[pos..pos + byte_len]
+                .chunks_exact_mut(2)
+                .zip(sl.iter().rev())
+            {
+                let wb = w.to_le_bytes();
+                dst_w[0] = wb[0];
+                dst_w[1] = wb[1];
+            }
+            pos += byte_len;
+        }
+        out
+    })
 }
 
 fn compress_rans4(data: &[u8], counts: &[u32; 256], active: usize) -> Vec<u8> {

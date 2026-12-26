@@ -78,8 +78,11 @@ const MDF2_MODE_EXP_RICE_TRAJ_HALF: u8 = 5;
 /// `MDF2` v2 mode tag: 2-step linear trajectory (`alpha = 1.0`) Exponent-Conditioned Rice + rANS.
 const MDF2_MODE_EXP_RICE_TRAJ_FULL: u8 = 6;
 
-/// `MDF2` v2 mode tag: 2-step optimal `alpha/8` trajectory (`flags = alpha_num in {0,2,4,6,7,8}`).
+/// `MDF2` v2 mode tag: 2-step optimal `alpha/8` trajectory (`flags & 0x0F = alpha_num`).
 const MDF2_MODE_EXP_RICE_TRAJ_ALPHA: u8 = 7;
+
+/// `MDF2` v2 frame flag (bit 7): dual-context quotient rANS (`ctx = k_table[exp] >> 7`).
+const MDF2_FLAG_DUAL_CTX: u8 = 0x80;
 
 /// `MDF2` chunk flag: quotient/exponent stream is 4-way rANS compressed.
 const MDF2_CHUNK_FLAG_Q_RANS: u32 = 0x8000_0000;
@@ -793,16 +796,17 @@ pub fn compress_structured_delta(
                 if current.len() % 2 == 0 =>
             {
                 if entropy_bypass && current.len() >= 4096 {
-                    if let Some(k_table) =
+                    if let Some((k_table, dual_ctx)) =
                         choose_exp_rice_u16(current, prev, None, dtype, 0)
                     {
+                        let flags = if dual_ctx { MDF2_FLAG_DUAL_CTX } else { 0 };
                         return compress_exp_rice_u16(
                             current,
                             prev,
                             None,
                             dtype,
                             MDF2_MODE_EXP_RICE_1STEP,
-                            0,
+                            flags,
                             &k_table,
                         );
                     }
@@ -814,15 +818,16 @@ pub fn compress_structured_delta(
             }
             (DeltaEncoding::FloatOrderedZigZag, DType::Float32) if current.len() % 4 == 0 => {
                 if entropy_bypass && current.len() >= 4096 {
-                    if let Some(k_table) =
+                    if let Some((k_table, dual_ctx)) =
                         choose_exp_rice_u32(current, prev, None, 0)
                     {
+                        let flags = if dual_ctx { MDF2_FLAG_DUAL_CTX } else { 0 };
                         return compress_exp_rice_u32(
                             current,
                             prev,
                             None,
                             MDF2_MODE_EXP_RICE_1STEP,
-                            0,
+                            flags,
                             &k_table,
                         );
                     }
@@ -896,16 +901,17 @@ pub fn compress_structured_trajectory(
         DType::BFloat16 | DType::Float16 if current.len() % 2 == 0 => {
             let alpha_num = select_trajectory_alpha_u16(current, previous, p2);
             if entropy_bypass && current.len() >= 4096 {
-                if let Some(k_table) =
+                if let Some((k_table, dual_ctx)) =
                     choose_exp_rice_u16(current, previous, Some(p2), dtype, alpha_num)
                 {
-                    let (mdf2_mode, alpha_flag) = if alpha_num == 0 {
-                        (MDF2_MODE_EXP_RICE_1STEP, 0)
+                    let dual_bit = if dual_ctx { MDF2_FLAG_DUAL_CTX } else { 0 };
+                    let (mdf2_mode, flags) = if alpha_num == 0 {
+                        (MDF2_MODE_EXP_RICE_1STEP, dual_bit)
                     } else {
-                        (MDF2_MODE_EXP_RICE_TRAJ_ALPHA, alpha_num)
+                        (MDF2_MODE_EXP_RICE_TRAJ_ALPHA, alpha_num | dual_bit)
                     };
                     return compress_exp_rice_u16(
-                        current, previous, Some(p2), dtype, mdf2_mode, alpha_flag, &k_table,
+                        current, previous, Some(p2), dtype, mdf2_mode, flags, &k_table,
                     );
                 }
             }
@@ -927,14 +933,17 @@ pub fn compress_structured_trajectory(
         DType::Float32 if current.len() % 4 == 0 => {
             let alpha_num = select_trajectory_alpha_u32(current, previous, p2);
             if entropy_bypass && current.len() >= 4096 {
-                if let Some(k_table) = choose_exp_rice_u32(current, previous, Some(p2), alpha_num) {
-                    let (mdf2_mode, alpha_flag) = if alpha_num == 0 {
-                        (MDF2_MODE_EXP_RICE_1STEP, 0)
+                if let Some((k_table, dual_ctx)) =
+                    choose_exp_rice_u32(current, previous, Some(p2), alpha_num)
+                {
+                    let dual_bit = if dual_ctx { MDF2_FLAG_DUAL_CTX } else { 0 };
+                    let (mdf2_mode, flags) = if alpha_num == 0 {
+                        (MDF2_MODE_EXP_RICE_1STEP, dual_bit)
                     } else {
-                        (MDF2_MODE_EXP_RICE_TRAJ_ALPHA, alpha_num)
+                        (MDF2_MODE_EXP_RICE_TRAJ_ALPHA, alpha_num | dual_bit)
                     };
                     return compress_exp_rice_u32(
-                        current, previous, Some(p2), mdf2_mode, alpha_flag, &k_table,
+                        current, previous, Some(p2), mdf2_mode, flags, &k_table,
                     );
                 }
             }
@@ -2382,7 +2391,7 @@ fn unpack_tail(src: &[u8], count: usize, k: usize, out: &mut [u64]) {
 }
 
 /// Parallel chunk size in elements for `MDF2` v2 chunk-parallel Exponent-Conditioned Rice+rANS.
-const MDF2_V2_CHUNK_ELEMS: usize = 65_536;
+const MDF2_V2_CHUNK_ELEMS: usize = 131_072;
 
 /// Unbiased (Miller-Madow corrected) Shannon entropy estimate in bits/symbol.
 #[inline]
@@ -2467,6 +2476,95 @@ fn build_base_exp_k_f64(
     base_k
 }
 
+/// Test whether splitting `q = z >> k[e]` into 2 rANS contexts (`ctx = k_table[e] >> 7`)
+/// strictly reduces Shannon entropy by at least `0.04 bits/elem`.
+///
+/// Evaluates both:
+/// 1. `k == 0` vs `k > 0` split (captures unshifted discrete vs shifted geometric BF16 residuals)
+/// 2. Fractional residual-excess split (`base_k_f64[e] - k[e]` around weighted median)
+fn maybe_enable_dual_ctx<Z: Copy + Into<u64>>(
+    samples: &[(u8, Z)],
+    base_k: &[f64],
+    mut table: Vec<u8>,
+) -> (Vec<u8>, bool) {
+    let total = samples.len();
+    if total < 1024 {
+        return (table, false);
+    }
+    let total_f = total as f64;
+
+    let mut q_all = [0u32; 256];
+    for &(e, z) in samples {
+        let k = table[e as usize];
+        let q = (z.into() >> k).min(255) as usize;
+        q_all[q] += 1;
+    }
+    let h_all = histogram_entropy_unbiased(&q_all, total_f);
+
+    let eval_split = |is_ctx1: &[bool]| -> Option<f64> {
+        let mut c0 = [0u32; 256];
+        let mut c1 = [0u32; 256];
+        let (mut n0, mut n1) = (0usize, 0usize);
+        for &(e, z) in samples {
+            let k = table[e as usize];
+            let q = (z.into() >> k).min(255) as usize;
+            if is_ctx1[e as usize] {
+                c1[q] += 1;
+                n1 += 1;
+            } else {
+                c0[q] += 1;
+                n0 += 1;
+            }
+        }
+        if n0 < 512 || n1 < 512 {
+            return None;
+        }
+        let h0 = histogram_entropy_unbiased(&c0, n0 as f64);
+        let h1 = histogram_entropy_unbiased(&c1, n1 as f64);
+        Some((n0 as f64 * h0 + n1 as f64 * h1) / total_f)
+    };
+
+    let num_exps = table.len();
+    let mut best_h = h_all - 0.04;
+    let mut best_split: Option<Vec<bool>> = None;
+
+    // Candidate 1: k == 0 vs k > 0
+    let split_k0: Vec<bool> = table.iter().map(|&k| k > 0).collect();
+    if let Some(h) = eval_split(&split_k0) {
+        if h < best_h {
+            best_h = h;
+            best_split = Some(split_k0);
+        }
+    }
+
+    // Candidate 2: fractional excess (base_k[e] - k[e]) median split
+    let mut fracs: Vec<f64> = samples
+        .iter()
+        .map(|&(e, _)| base_k[e as usize] - (table[e as usize] as f64))
+        .collect();
+    fracs.sort_unstable_by(|a, b| a.total_cmp(b));
+    let med = fracs[fracs.len() / 2];
+    let split_frac: Vec<bool> = (0..num_exps)
+        .map(|e| (base_k[e] - (table[e] as f64)) >= med)
+        .collect();
+    if let Some(h) = eval_split(&split_frac) {
+        if h < best_h {
+            best_split = Some(split_frac);
+        }
+    }
+
+    if let Some(split) = best_split {
+        for (slot, &is1) in table.iter_mut().zip(split.iter()) {
+            if is1 {
+                *slot |= 0x80;
+            }
+        }
+        (table, true)
+    } else {
+        (table, false)
+    }
+}
+
 /// Choose optimal per-exponent Rice bit-width table `k_table` for 16-bit floats (BF16 / FP16).
 fn choose_exp_rice_u16(
     current: &[u8],
@@ -2474,7 +2572,7 @@ fn choose_exp_rice_u16(
     prev2: Option<&[u8]>,
     dtype: DType,
     alpha_num: u8,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, bool)> {
     let n = current.len() / 2;
     let num_exps = if dtype == DType::Float16 { 32 } else { 256 };
     let max_k = 12.0f64;
@@ -2582,7 +2680,7 @@ fn choose_exp_rice_u16(
         }
     }
 
-    best_table
+    best_table.map(|t| maybe_enable_dual_ctx(&samples, &base_k, t))
 }
 
 /// Choose optimal per-exponent Rice bit-width table `k_table` for 32-bit floats (FP32).
@@ -2591,7 +2689,7 @@ fn choose_exp_rice_u32(
     prev: &[u8],
     prev2: Option<&[u8]>,
     alpha_num: u8,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, bool)> {
     let n = current.len() / 4;
     let num_exps = 256usize;
     let max_k = 24.0f64;
@@ -2716,7 +2814,7 @@ fn choose_exp_rice_u32(
         }
     }
 
-    best_table
+    best_table.map(|t| maybe_enable_dual_ctx(&samples, &base_k, t))
 }
 
 /// Assemble an `MDF2` v2 chunk-parallel frame from header metadata, `k_table`, and encoded chunks.
@@ -2755,7 +2853,63 @@ fn assemble_mdf2_v2_frame(
     Ok(out)
 }
 
-/// Serialize one L2-resident `MDF2` v2 chunk (`q_plane` via 4-way rANS, raw `rem_bytes`, optional `ovf`).
+/// Serialize one L2-resident dual-context `MDF2` v2 chunk (`q0`/`q1` via 8-way rANS, raw `rem_bytes`, optional `ovf`).
+fn pack_mdf2_v2_chunk_dual(
+    q0: &[u8],
+    q1: &[u8],
+    rem_bytes: &[u8],
+    ovf_raw: &[u8],
+    ovf_count: usize,
+) -> Result<Vec<u8>> {
+    let q0_rans = crate::rans::compress_stripe(q0);
+    let (q0_slice, q0_hdr): (&[u8], u32) = if q0_rans.len() < q0.len() {
+        (&q0_rans, (q0_rans.len() as u32) | MDF2_CHUNK_FLAG_Q_RANS)
+    } else {
+        (q0, q0.len() as u32)
+    };
+    let q1_rans = crate::rans::compress_stripe(q1);
+    let (q1_slice, q1_hdr): (&[u8], u32) = if q1_rans.len() < q1.len() {
+        (&q1_rans, (q1_rans.len() as u32) | MDF2_CHUNK_FLAG_Q_RANS)
+    } else {
+        (q1, q1.len() as u32)
+    };
+
+    let q_total_len = 12 + q0_slice.len() + q1_slice.len();
+    let ovf_comp_buf;
+    let (ovf_slice, ovf_hdr_len): (&[u8], u32) = if ovf_raw.is_empty() {
+        (&[], 0)
+    } else if ovf_raw.len() >= 128 {
+        let comp = zstd::bulk::compress(ovf_raw, 1)
+            .map_err(|e| MithrilError::Compression(e.to_string()))?;
+        if comp.len() < ovf_raw.len() {
+            ovf_comp_buf = comp;
+            (
+                ovf_comp_buf.as_slice(),
+                (ovf_comp_buf.len() as u32) | MDF2_CHUNK_FLAG_OVF_ZSTD,
+            )
+        } else {
+            (ovf_raw, ovf_raw.len() as u32)
+        }
+    } else {
+        (ovf_raw, ovf_raw.len() as u32)
+    };
+
+    let mut ch = Vec::with_capacity(16 + q_total_len + rem_bytes.len() + ovf_slice.len());
+    ch.extend_from_slice(&(q_total_len as u32).to_le_bytes());
+    ch.extend_from_slice(&(rem_bytes.len() as u32).to_le_bytes());
+    ch.extend_from_slice(&(ovf_count as u32).to_le_bytes());
+    ch.extend_from_slice(&ovf_hdr_len.to_le_bytes());
+    ch.extend_from_slice(&(q0.len() as u32).to_le_bytes());
+    ch.extend_from_slice(&q0_hdr.to_le_bytes());
+    ch.extend_from_slice(&q1_hdr.to_le_bytes());
+    ch.extend_from_slice(q0_slice);
+    ch.extend_from_slice(q1_slice);
+    ch.extend_from_slice(rem_bytes);
+    ch.extend_from_slice(ovf_slice);
+    Ok(ch)
+}
+
+/// Serialize one L2-resident `MDF2` v2 chunk (`q_plane` via 8-way rANS, raw `rem_bytes`, optional `ovf`).
 fn pack_mdf2_v2_chunk(
     q_plane: &[u8],
     rem_bytes: &[u8],
@@ -2862,12 +3016,14 @@ fn compress_exp_rice_u16(
     prev2: Option<&[u8]>,
     dtype: DType,
     mdf2_mode: u8,
-    alpha_flag: u8,
+    flags: u8,
     k_table: &[u8],
 ) -> Result<Vec<u8>> {
     let n = current.len() / 2;
     let num_chunks = n.div_ceil(MDF2_V2_CHUNK_ELEMS);
     let is_fp16 = dtype == DType::Float16;
+    let alpha_flag = flags & 0x0F;
+    let dual_ctx = (flags & MDF2_FLAG_DUAL_CTX) != 0;
 
     let encode_chunk = |cidx: usize| -> Result<Vec<u8>> {
         let elem_off = cidx * MDF2_V2_CHUNK_ELEMS;
@@ -2878,50 +3034,120 @@ fn compress_exp_rice_u16(
         let p1_s = &prev[b_off..b_end];
         let p2_s = prev2.map(|p2| &p2[b_off..b_end]);
 
-        let mut q_buf = vec![0u8; count];
         let mut rem_bytes = Vec::with_capacity(count);
         let mut ovf_raw = Vec::new();
         let mut ovf_count = 0usize;
         let mut bit_buf: u64 = 0;
         let mut bit_cnt: u32 = 0;
 
-        for (i, q_slot) in q_buf.iter_mut().enumerate() {
-            let off = i * 2;
-            let p1_bits = u16::from_le_bytes([p1_s[off], p1_s[off + 1]]);
-            let exp = if is_fp16 {
-                ((p1_bits >> 10) & 0x1F) as usize
-            } else {
-                ((p1_bits >> 7) & 0xFF) as usize
-            };
-            let k = k_table[exp] as u32;
+        if dual_ctx {
+            let mut q0 = vec![0u8; count];
+            let mut q1 = vec![0u8; count];
+            let mut q_lens = [0usize; 2];
+            {
+                let q_bufs: [&mut [u8]; 2] = [&mut q0, &mut q1];
+                for i in 0..count {
+                    let off = i * 2;
+                    let p1_bits = u16::from_le_bytes([p1_s[off], p1_s[off + 1]]);
+                    let exp = if is_fp16 {
+                        ((p1_bits >> 10) & 0x1F) as usize
+                    } else {
+                        ((p1_bits >> 7) & 0xFF) as usize
+                    };
+                    let entry = k_table[exp];
+                    let k = (entry & 0x7F) as u32;
+                    let ctx = (entry >> 7) as usize;
 
-            let oc = float_to_ordered_u16(u16::from_le_bytes([cur_s[off], cur_s[off + 1]]));
-            let op1 = float_to_ordered_u16(p1_bits);
-            let pred = match (mdf2_mode, p2_s) {
-                (MDF2_MODE_EXP_RICE_TRAJ_ALPHA, Some(p2)) if alpha_flag > 0 => {
-                    let op2 = float_to_ordered_u16(u16::from_le_bytes([p2[off], p2[off + 1]]));
-                    op1.wrapping_add(apply_alpha_i16(op1.wrapping_sub(op2) as i16, alpha_flag))
+                    let oc = float_to_ordered_u16(u16::from_le_bytes([cur_s[off], cur_s[off + 1]]));
+                    let op1 = float_to_ordered_u16(p1_bits);
+                    let pred = match (mdf2_mode, p2_s) {
+                        (MDF2_MODE_EXP_RICE_TRAJ_ALPHA, Some(p2)) if alpha_flag > 0 => {
+                            let op2 =
+                                float_to_ordered_u16(u16::from_le_bytes([p2[off], p2[off + 1]]));
+                            op1.wrapping_add(apply_alpha_i16(
+                                op1.wrapping_sub(op2) as i16,
+                                alpha_flag,
+                            ))
+                        }
+                        (MDF2_MODE_EXP_RICE_TRAJ_HALF, Some(p2)) => {
+                            let op2 =
+                                float_to_ordered_u16(u16::from_le_bytes([p2[off], p2[off + 1]]));
+                            op1.wrapping_add(((op1.wrapping_sub(op2) as i16) >> 1) as u16)
+                        }
+                        (MDF2_MODE_EXP_RICE_TRAJ_FULL, Some(p2)) => {
+                            let op2 =
+                                float_to_ordered_u16(u16::from_le_bytes([p2[off], p2[off + 1]]));
+                            op1.wrapping_add(op1.wrapping_sub(op2))
+                        }
+                        _ => op1,
+                    };
+                    let zz = zigzag_encode_i16(oc.wrapping_sub(pred) as i16);
+                    let q = zz >> k;
+                    let qb = if q >= 255 {
+                        ovf_raw.extend_from_slice(&q.to_le_bytes());
+                        ovf_count += 1;
+                        255u8
+                    } else {
+                        q as u8
+                    };
+                    let q_idx = q_lens[ctx];
+                    q_bufs[ctx][q_idx] = qb;
+                    q_lens[ctx] = q_idx + 1;
+
+                    let rem = (zz as u64) & ((1u64 << k) - 1);
+                    bit_buf |= rem << bit_cnt;
+                    bit_cnt += k;
+                    if bit_cnt >= 32 {
+                        rem_bytes.extend_from_slice(&(bit_buf as u32).to_le_bytes());
+                        bit_buf >>= 32;
+                        bit_cnt -= 32;
+                    }
                 }
-                (MDF2_MODE_EXP_RICE_TRAJ_HALF, Some(p2)) => {
-                    let op2 = float_to_ordered_u16(u16::from_le_bytes([p2[off], p2[off + 1]]));
-                    op1.wrapping_add(((op1.wrapping_sub(op2) as i16) >> 1) as u16)
-                }
-                (MDF2_MODE_EXP_RICE_TRAJ_FULL, Some(p2)) => {
-                    let op2 = float_to_ordered_u16(u16::from_le_bytes([p2[off], p2[off + 1]]));
-                    op1.wrapping_add(op1.wrapping_sub(op2))
-                }
-                _ => op1,
-            };
-            let zz = zigzag_encode_i16(oc.wrapping_sub(pred) as i16);
-            let q = zz >> k;
-            if q >= 255 {
-                *q_slot = 255;
-                ovf_raw.extend_from_slice(&q.to_le_bytes());
-                ovf_count += 1;
-            } else {
-                *q_slot = q as u8;
             }
-            if k > 0 {
+            while bit_cnt > 0 {
+                rem_bytes.push(bit_buf as u8);
+                bit_buf >>= 8;
+                bit_cnt = bit_cnt.saturating_sub(8);
+            }
+            pack_mdf2_v2_chunk_dual(&q0[..q_lens[0]], &q1[..q_lens[1]], &rem_bytes, &ovf_raw, ovf_count)
+        } else {
+            let mut q_buf = vec![0u8; count];
+            for (i, q_slot) in q_buf.iter_mut().enumerate() {
+                let off = i * 2;
+                let p1_bits = u16::from_le_bytes([p1_s[off], p1_s[off + 1]]);
+                let exp = if is_fp16 {
+                    ((p1_bits >> 10) & 0x1F) as usize
+                } else {
+                    ((p1_bits >> 7) & 0xFF) as usize
+                };
+                let k = (k_table[exp] & 0x7F) as u32;
+
+                let oc = float_to_ordered_u16(u16::from_le_bytes([cur_s[off], cur_s[off + 1]]));
+                let op1 = float_to_ordered_u16(p1_bits);
+                let pred = match (mdf2_mode, p2_s) {
+                    (MDF2_MODE_EXP_RICE_TRAJ_ALPHA, Some(p2)) if alpha_flag > 0 => {
+                        let op2 = float_to_ordered_u16(u16::from_le_bytes([p2[off], p2[off + 1]]));
+                        op1.wrapping_add(apply_alpha_i16(op1.wrapping_sub(op2) as i16, alpha_flag))
+                    }
+                    (MDF2_MODE_EXP_RICE_TRAJ_HALF, Some(p2)) => {
+                        let op2 = float_to_ordered_u16(u16::from_le_bytes([p2[off], p2[off + 1]]));
+                        op1.wrapping_add(((op1.wrapping_sub(op2) as i16) >> 1) as u16)
+                    }
+                    (MDF2_MODE_EXP_RICE_TRAJ_FULL, Some(p2)) => {
+                        let op2 = float_to_ordered_u16(u16::from_le_bytes([p2[off], p2[off + 1]]));
+                        op1.wrapping_add(op1.wrapping_sub(op2))
+                    }
+                    _ => op1,
+                };
+                let zz = zigzag_encode_i16(oc.wrapping_sub(pred) as i16);
+                let q = zz >> k;
+                if q >= 255 {
+                    *q_slot = 255;
+                    ovf_raw.extend_from_slice(&q.to_le_bytes());
+                    ovf_count += 1;
+                } else {
+                    *q_slot = q as u8;
+                }
                 let rem = (zz as u64) & ((1u64 << k) - 1);
                 bit_buf |= rem << bit_cnt;
                 bit_cnt += k;
@@ -2931,14 +3157,13 @@ fn compress_exp_rice_u16(
                     bit_cnt -= 32;
                 }
             }
+            while bit_cnt > 0 {
+                rem_bytes.push(bit_buf as u8);
+                bit_buf >>= 8;
+                bit_cnt = bit_cnt.saturating_sub(8);
+            }
+            pack_mdf2_v2_chunk(&q_buf, &rem_bytes, &ovf_raw, ovf_count)
         }
-        while bit_cnt > 0 {
-            rem_bytes.push(bit_buf as u8);
-            bit_buf >>= 8;
-            bit_cnt = bit_cnt.saturating_sub(8);
-        }
-
-        pack_mdf2_v2_chunk(&q_buf, &rem_bytes, &ovf_raw, ovf_count)
     };
 
     let chunks: Result<Vec<Vec<u8>>> = if current.len() >= PARALLEL_THRESHOLD {
@@ -2946,7 +3171,7 @@ fn compress_exp_rice_u16(
     } else {
         (0..num_chunks).map(encode_chunk).collect()
     };
-    assemble_mdf2_v2_frame(mdf2_mode, alpha_flag, k_table, chunks?)
+    assemble_mdf2_v2_frame(mdf2_mode, flags, k_table, chunks?)
 }
 
 /// Chunk-parallel Exponent-Conditioned Variable-k Rice-Split + 8-way rANS encoder for FP32.
@@ -2955,11 +3180,13 @@ fn compress_exp_rice_u32(
     prev: &[u8],
     prev2: Option<&[u8]>,
     mdf2_mode: u8,
-    alpha_flag: u8,
+    flags: u8,
     k_table: &[u8],
 ) -> Result<Vec<u8>> {
     let n = current.len() / 4;
     let num_chunks = n.div_ceil(MDF2_V2_CHUNK_ELEMS);
+    let alpha_flag = flags & 0x0F;
+    let dual_ctx = (flags & MDF2_FLAG_DUAL_CTX) != 0;
 
     let encode_chunk = |cidx: usize| -> Result<Vec<u8>> {
         let elem_off = cidx * MDF2_V2_CHUNK_ELEMS;
@@ -2970,67 +3197,155 @@ fn compress_exp_rice_u32(
         let p1_s = &prev[b_off..b_end];
         let p2_s = prev2.map(|p2| &p2[b_off..b_end]);
 
-        let mut q_buf = vec![0u8; count];
         let mut rem_bytes = Vec::with_capacity(count * 2);
         let mut ovf_raw = Vec::new();
         let mut ovf_count = 0usize;
         let mut bit_buf: u64 = 0;
         let mut bit_cnt: u32 = 0;
 
-        for (i, q_slot) in q_buf.iter_mut().enumerate() {
-            let off = i * 4;
-            let p1_bits =
-                u32::from_le_bytes([p1_s[off], p1_s[off + 1], p1_s[off + 2], p1_s[off + 3]]);
-            let exp = ((p1_bits >> 23) & 0xFF) as usize;
-            let k = k_table[exp] as u32;
+        if dual_ctx {
+            let mut q0 = vec![0u8; count];
+            let mut q1 = vec![0u8; count];
+            let mut q_lens = [0usize; 2];
+            {
+                let q_bufs: [&mut [u8]; 2] = [&mut q0, &mut q1];
+                for i in 0..count {
+                    let off = i * 4;
+                    let p1_bits = u32::from_le_bytes([
+                        p1_s[off],
+                        p1_s[off + 1],
+                        p1_s[off + 2],
+                        p1_s[off + 3],
+                    ]);
+                    let exp = ((p1_bits >> 23) & 0xFF) as usize;
+                    let entry = k_table[exp];
+                    let k = (entry & 0x7F) as u32;
+                    let ctx = (entry >> 7) as usize;
 
-            let oc = float_to_ordered_u32(u32::from_le_bytes([
-                cur_s[off],
-                cur_s[off + 1],
-                cur_s[off + 2],
-                cur_s[off + 3],
-            ]));
-            let op1 = float_to_ordered_u32(p1_bits);
-            let pred = match (mdf2_mode, p2_s) {
-                (MDF2_MODE_EXP_RICE_TRAJ_ALPHA, Some(p2)) if alpha_flag > 0 => {
-                    let op2 = float_to_ordered_u32(u32::from_le_bytes([
-                        p2[off],
-                        p2[off + 1],
-                        p2[off + 2],
-                        p2[off + 3],
+                    let oc = float_to_ordered_u32(u32::from_le_bytes([
+                        cur_s[off],
+                        cur_s[off + 1],
+                        cur_s[off + 2],
+                        cur_s[off + 3],
                     ]));
-                    op1.wrapping_add(apply_alpha_i32(op1.wrapping_sub(op2) as i32, alpha_flag))
+                    let op1 = float_to_ordered_u32(p1_bits);
+                    let pred = match (mdf2_mode, p2_s) {
+                        (MDF2_MODE_EXP_RICE_TRAJ_ALPHA, Some(p2)) if alpha_flag > 0 => {
+                            let op2 = float_to_ordered_u32(u32::from_le_bytes([
+                                p2[off],
+                                p2[off + 1],
+                                p2[off + 2],
+                                p2[off + 3],
+                            ]));
+                            op1.wrapping_add(apply_alpha_i32(
+                                op1.wrapping_sub(op2) as i32,
+                                alpha_flag,
+                            ))
+                        }
+                        (MDF2_MODE_EXP_RICE_TRAJ_HALF, Some(p2)) => {
+                            let op2 = float_to_ordered_u32(u32::from_le_bytes([
+                                p2[off],
+                                p2[off + 1],
+                                p2[off + 2],
+                                p2[off + 3],
+                            ]));
+                            op1.wrapping_add(((op1.wrapping_sub(op2) as i32) >> 1) as u32)
+                        }
+                        (MDF2_MODE_EXP_RICE_TRAJ_FULL, Some(p2)) => {
+                            let op2 = float_to_ordered_u32(u32::from_le_bytes([
+                                p2[off],
+                                p2[off + 1],
+                                p2[off + 2],
+                                p2[off + 3],
+                            ]));
+                            op1.wrapping_add(op1.wrapping_sub(op2))
+                        }
+                        _ => op1,
+                    };
+                    let zz = zigzag_encode_i32(oc.wrapping_sub(pred) as i32);
+                    let q = zz >> k;
+                    let qb = if q >= 255 {
+                        ovf_raw.extend_from_slice(&q.to_le_bytes());
+                        ovf_count += 1;
+                        255u8
+                    } else {
+                        q as u8
+                    };
+                    let q_idx = q_lens[ctx];
+                    q_bufs[ctx][q_idx] = qb;
+                    q_lens[ctx] = q_idx + 1;
+
+                    let rem = (zz as u64) & ((1u64 << k) - 1);
+                    bit_buf |= rem << bit_cnt;
+                    bit_cnt += k;
+                    if bit_cnt >= 32 {
+                        rem_bytes.extend_from_slice(&(bit_buf as u32).to_le_bytes());
+                        bit_buf >>= 32;
+                        bit_cnt -= 32;
+                    }
                 }
-                (MDF2_MODE_EXP_RICE_TRAJ_HALF, Some(p2)) => {
-                    let op2 = float_to_ordered_u32(u32::from_le_bytes([
-                        p2[off],
-                        p2[off + 1],
-                        p2[off + 2],
-                        p2[off + 3],
-                    ]));
-                    op1.wrapping_add(((op1.wrapping_sub(op2) as i32) >> 1) as u32)
-                }
-                (MDF2_MODE_EXP_RICE_TRAJ_FULL, Some(p2)) => {
-                    let op2 = float_to_ordered_u32(u32::from_le_bytes([
-                        p2[off],
-                        p2[off + 1],
-                        p2[off + 2],
-                        p2[off + 3],
-                    ]));
-                    op1.wrapping_add(op1.wrapping_sub(op2))
-                }
-                _ => op1,
-            };
-            let zz = zigzag_encode_i32(oc.wrapping_sub(pred) as i32);
-            let q = zz >> k;
-            if q >= 255 {
-                *q_slot = 255;
-                ovf_raw.extend_from_slice(&q.to_le_bytes());
-                ovf_count += 1;
-            } else {
-                *q_slot = q as u8;
             }
-            if k > 0 {
+            while bit_cnt > 0 {
+                rem_bytes.push(bit_buf as u8);
+                bit_buf >>= 8;
+                bit_cnt = bit_cnt.saturating_sub(8);
+            }
+            pack_mdf2_v2_chunk_dual(&q0[..q_lens[0]], &q1[..q_lens[1]], &rem_bytes, &ovf_raw, ovf_count)
+        } else {
+            let mut q_buf = vec![0u8; count];
+            for (i, q_slot) in q_buf.iter_mut().enumerate() {
+                let off = i * 4;
+                let p1_bits =
+                    u32::from_le_bytes([p1_s[off], p1_s[off + 1], p1_s[off + 2], p1_s[off + 3]]);
+                let exp = ((p1_bits >> 23) & 0xFF) as usize;
+                let k = (k_table[exp] & 0x7F) as u32;
+
+                let oc = float_to_ordered_u32(u32::from_le_bytes([
+                    cur_s[off],
+                    cur_s[off + 1],
+                    cur_s[off + 2],
+                    cur_s[off + 3],
+                ]));
+                let op1 = float_to_ordered_u32(p1_bits);
+                let pred = match (mdf2_mode, p2_s) {
+                    (MDF2_MODE_EXP_RICE_TRAJ_ALPHA, Some(p2)) if alpha_flag > 0 => {
+                        let op2 = float_to_ordered_u32(u32::from_le_bytes([
+                            p2[off],
+                            p2[off + 1],
+                            p2[off + 2],
+                            p2[off + 3],
+                        ]));
+                        op1.wrapping_add(apply_alpha_i32(op1.wrapping_sub(op2) as i32, alpha_flag))
+                    }
+                    (MDF2_MODE_EXP_RICE_TRAJ_HALF, Some(p2)) => {
+                        let op2 = float_to_ordered_u32(u32::from_le_bytes([
+                            p2[off],
+                            p2[off + 1],
+                            p2[off + 2],
+                            p2[off + 3],
+                        ]));
+                        op1.wrapping_add(((op1.wrapping_sub(op2) as i32) >> 1) as u32)
+                    }
+                    (MDF2_MODE_EXP_RICE_TRAJ_FULL, Some(p2)) => {
+                        let op2 = float_to_ordered_u32(u32::from_le_bytes([
+                            p2[off],
+                            p2[off + 1],
+                            p2[off + 2],
+                            p2[off + 3],
+                        ]));
+                        op1.wrapping_add(op1.wrapping_sub(op2))
+                    }
+                    _ => op1,
+                };
+                let zz = zigzag_encode_i32(oc.wrapping_sub(pred) as i32);
+                let q = zz >> k;
+                if q >= 255 {
+                    *q_slot = 255;
+                    ovf_raw.extend_from_slice(&q.to_le_bytes());
+                    ovf_count += 1;
+                } else {
+                    *q_slot = q as u8;
+                }
                 let rem = (zz as u64) & ((1u64 << k) - 1);
                 bit_buf |= rem << bit_cnt;
                 bit_cnt += k;
@@ -3040,14 +3355,13 @@ fn compress_exp_rice_u32(
                     bit_cnt -= 32;
                 }
             }
+            while bit_cnt > 0 {
+                rem_bytes.push(bit_buf as u8);
+                bit_buf >>= 8;
+                bit_cnt = bit_cnt.saturating_sub(8);
+            }
+            pack_mdf2_v2_chunk(&q_buf, &rem_bytes, &ovf_raw, ovf_count)
         }
-        while bit_cnt > 0 {
-            rem_bytes.push(bit_buf as u8);
-            bit_buf >>= 8;
-            bit_cnt = bit_cnt.saturating_sub(8);
-        }
-
-        pack_mdf2_v2_chunk(&q_buf, &rem_bytes, &ovf_raw, ovf_count)
     };
 
     let chunks: Result<Vec<Vec<u8>>> = if current.len() >= PARALLEL_THRESHOLD {
@@ -3055,7 +3369,7 @@ fn compress_exp_rice_u32(
     } else {
         (0..num_chunks).map(encode_chunk).collect()
     };
-    assemble_mdf2_v2_frame(mdf2_mode, alpha_flag, k_table, chunks?)
+    assemble_mdf2_v2_frame(mdf2_mode, flags, k_table, chunks?)
 }
 
 /// Decompress an `MDF2` v2 chunk-parallel Exponent-Conditioned Rice+rANS or FP16-rANS frame.
@@ -3072,7 +3386,9 @@ fn decompress_mdf2_v2_frame(
     } else {
         framed[6] as usize
     };
-    let alpha_flag = framed[7];
+    let flags = framed[7];
+    let alpha_flag = flags & 0x0F;
+    let dual_ctx = (flags & MDF2_FLAG_DUAL_CTX) != 0;
     let chunk_elems =
         u32::from_le_bytes([framed[8], framed[9], framed[10], framed[11]]) as usize;
     let num_chunks =
@@ -3254,6 +3570,54 @@ fn decompress_mdf2_v2_frame(
         ));
     }
 
+    #[inline]
+    fn decode_dual_q(q_src: &[u8], total_count: usize) -> Result<(Vec<u8>, Vec<u8>)> {
+        if q_src.len() < 12 {
+            return Err(MithrilError::Decompression(
+                "Truncated MDF2 v2 dual-ctx header".into(),
+            ));
+        }
+        let q0_count = u32::from_le_bytes(q_src[0..4].try_into().unwrap()) as usize;
+        if q0_count > total_count {
+            return Err(MithrilError::Decompression(
+                "Invalid MDF2 v2 dual-ctx q0_count".into(),
+            ));
+        }
+        let q1_count = total_count - q0_count;
+        let q0_hdr = u32::from_le_bytes(q_src[4..8].try_into().unwrap());
+        let q1_hdr = u32::from_le_bytes(q_src[8..12].try_into().unwrap());
+        let q0_rans = (q0_hdr & MDF2_CHUNK_FLAG_Q_RANS) != 0;
+        let q1_rans = (q1_hdr & MDF2_CHUNK_FLAG_Q_RANS) != 0;
+        let q0_len = (q0_hdr & !MDF2_CHUNK_FLAG_Q_RANS) as usize;
+        let q1_len = (q1_hdr & !MDF2_CHUNK_FLAG_Q_RANS) as usize;
+        if 12 + q0_len + q1_len > q_src.len() {
+            return Err(MithrilError::Decompression(
+                "Truncated MDF2 v2 dual-ctx payloads".into(),
+            ));
+        }
+        let q0_src = &q_src[12..12 + q0_len];
+        let q1_src = &q_src[12 + q0_len..12 + q0_len + q1_len];
+        let mut q0 = vec![0u8; q0_count];
+        let mut q1 = vec![0u8; q1_count];
+        if q0_rans {
+            crate::rans::decompress_stripe_into(q0_src, &mut q0)?;
+        } else {
+            if q0_src.len() != q0_count {
+                return Err(MithrilError::Decompression("Invalid MDF2 v2 raw q0".into()));
+            }
+            q0.copy_from_slice(q0_src);
+        }
+        if q1_rans {
+            crate::rans::decompress_stripe_into(q1_src, &mut q1)?;
+        } else {
+            if q1_src.len() != q1_count {
+                return Err(MithrilError::Decompression("Invalid MDF2 v2 raw q1".into()));
+            }
+            q1.copy_from_slice(q1_src);
+        }
+        Ok((q0, q1))
+    }
+
     match elem_size {
         2 => {
             let is_fp16 = dtype == DType::Float16;
@@ -3270,17 +3634,22 @@ fn decompress_mdf2_v2_frame(
                 let p2_s = prev2.map(|p2| &p2[b_off..b_off + dst.len()]);
 
                 let pc = parse_chunk(chunk)?;
-                let mut q_buf = vec![0u8; count];
-                if pc.q_is_rans {
-                    crate::rans::decompress_stripe_into(pc.q_src, &mut q_buf)?;
+                let (q0_buf, q1_buf) = if dual_ctx {
+                    decode_dual_q(pc.q_src, count)?
                 } else {
-                    if pc.q_src.len() != count {
-                        return Err(MithrilError::Decompression(
-                            "Invalid MDF2 v2 raw q_buf length".into(),
-                        ));
+                    let mut q_buf = vec![0u8; count];
+                    if pc.q_is_rans {
+                        crate::rans::decompress_stripe_into(pc.q_src, &mut q_buf)?;
+                    } else {
+                        if pc.q_src.len() != count {
+                            return Err(MithrilError::Decompression(
+                                "Invalid MDF2 v2 raw q_buf length".into(),
+                            ));
+                        }
+                        q_buf.copy_from_slice(pc.q_src);
                     }
-                    q_buf.copy_from_slice(pc.q_src);
-                }
+                    (q_buf, Vec::new())
+                };
 
                 let ovf_decoded: std::borrow::Cow<'_, [u8]> = if pc.ovf_count == 0 {
                     std::borrow::Cow::Borrowed(&[])
@@ -3304,8 +3673,10 @@ fn decompress_mdf2_v2_frame(
                 let rem_bytes = pc.rem_bytes;
                 let rem_len = rem_bytes.len();
                 let mut ovf_idx = 0usize;
+                let mut q_pos = [0usize; 2];
+                let q_slices: [&[u8]; 2] = [&q0_buf, &q1_buf];
 
-                for (i, &qb) in q_buf.iter().enumerate() {
+                for i in 0..count {
                     let off = i * 2;
                     let p1_bits = u16::from_le_bytes([p1_s[off], p1_s[off + 1]]);
                     let exp = if is_fp16 {
@@ -3313,7 +3684,16 @@ fn decompress_mdf2_v2_frame(
                     } else {
                         ((p1_bits >> 7) & 0xFF) as usize
                     };
-                    let k = k_table[exp] as u32;
+                    let entry = k_table[exp];
+                    let k = (entry & 0x7F) as u32;
+                    let qb = if dual_ctx {
+                        let ctx = (entry >> 7) as usize;
+                        let p = q_pos[ctx];
+                        q_pos[ctx] = p + 1;
+                        q_slices[ctx][p]
+                    } else {
+                        q_slices[0][i]
+                    };
                     let q = if qb < 255 {
                         qb as u16
                     } else {
@@ -3321,33 +3701,29 @@ fn decompress_mdf2_v2_frame(
                         ovf_idx += 1;
                         u16::from_le_bytes([ovf_ref[o], ovf_ref[o + 1]])
                     };
-                    let rem = if k > 0 {
-                        if bit_cnt < k {
-                            if rem_pos + 4 <= rem_len {
-                                let w = u32::from_le_bytes([
-                                    rem_bytes[rem_pos],
-                                    rem_bytes[rem_pos + 1],
-                                    rem_bytes[rem_pos + 2],
-                                    rem_bytes[rem_pos + 3],
-                                ]) as u64;
-                                bit_buf |= w << bit_cnt;
-                                bit_cnt += 32;
-                                rem_pos += 4;
-                            } else {
-                                while bit_cnt < k && rem_pos < rem_len {
-                                    bit_buf |= (rem_bytes[rem_pos] as u64) << bit_cnt;
-                                    bit_cnt += 8;
-                                    rem_pos += 1;
-                                }
+                    // Branchless k extraction with hoisted 24-bit refill guard!
+                    if bit_cnt < 24 {
+                        if rem_pos + 4 <= rem_len {
+                            let w = u32::from_le_bytes([
+                                rem_bytes[rem_pos],
+                                rem_bytes[rem_pos + 1],
+                                rem_bytes[rem_pos + 2],
+                                rem_bytes[rem_pos + 3],
+                            ]) as u64;
+                            bit_buf |= w << bit_cnt;
+                            bit_cnt += 32;
+                            rem_pos += 4;
+                        } else {
+                            while bit_cnt < 24 && rem_pos < rem_len {
+                                bit_buf |= (rem_bytes[rem_pos] as u64) << bit_cnt;
+                                bit_cnt += 8;
+                                rem_pos += 1;
                             }
                         }
-                        let r = (bit_buf & ((1u64 << k) - 1)) as u16;
-                        bit_buf >>= k;
-                        bit_cnt -= k;
-                        r
-                    } else {
-                        0u16
-                    };
+                    }
+                    let rem = (bit_buf & ((1u64 << k) - 1)) as u16;
+                    bit_buf >>= k;
+                    bit_cnt = bit_cnt.saturating_sub(k);
 
                     let zz = (q << k) | rem;
                     let res = zigzag_decode_u16(zz) as u16;
@@ -3408,17 +3784,22 @@ fn decompress_mdf2_v2_frame(
                 let p2_s = prev2.map(|p2| &p2[b_off..b_off + dst.len()]);
 
                 let pc = parse_chunk(chunk)?;
-                let mut q_buf = vec![0u8; count];
-                if pc.q_is_rans {
-                    crate::rans::decompress_stripe_into(pc.q_src, &mut q_buf)?;
+                let (q0_buf, q1_buf) = if dual_ctx {
+                    decode_dual_q(pc.q_src, count)?
                 } else {
-                    if pc.q_src.len() != count {
-                        return Err(MithrilError::Decompression(
-                            "Invalid MDF2 v2 raw q_buf length".into(),
-                        ));
+                    let mut q_buf = vec![0u8; count];
+                    if pc.q_is_rans {
+                        crate::rans::decompress_stripe_into(pc.q_src, &mut q_buf)?;
+                    } else {
+                        if pc.q_src.len() != count {
+                            return Err(MithrilError::Decompression(
+                                "Invalid MDF2 v2 raw q_buf length".into(),
+                            ));
+                        }
+                        q_buf.copy_from_slice(pc.q_src);
                     }
-                    q_buf.copy_from_slice(pc.q_src);
-                }
+                    (q_buf, Vec::new())
+                };
 
                 let ovf_decoded: std::borrow::Cow<'_, [u8]> = if pc.ovf_count == 0 {
                     std::borrow::Cow::Borrowed(&[])
@@ -3442,8 +3823,10 @@ fn decompress_mdf2_v2_frame(
                 let rem_bytes = pc.rem_bytes;
                 let rem_len = rem_bytes.len();
                 let mut ovf_idx = 0usize;
+                let mut q_pos = [0usize; 2];
+                let q_slices: [&[u8]; 2] = [&q0_buf, &q1_buf];
 
-                for (i, &qb) in q_buf.iter().enumerate() {
+                for i in 0..count {
                     let off = i * 4;
                     let p1_bits = u32::from_le_bytes([
                         p1_s[off],
@@ -3452,7 +3835,16 @@ fn decompress_mdf2_v2_frame(
                         p1_s[off + 3],
                     ]);
                     let exp = ((p1_bits >> 23) & 0xFF) as usize;
-                    let k = k_table[exp] as u32;
+                    let entry = k_table[exp];
+                    let k = (entry & 0x7F) as u32;
+                    let qb = if dual_ctx {
+                        let ctx = (entry >> 7) as usize;
+                        let p = q_pos[ctx];
+                        q_pos[ctx] = p + 1;
+                        q_slices[ctx][p]
+                    } else {
+                        q_slices[0][i]
+                    };
                     let q = if qb < 255 {
                         qb as u32
                     } else {
@@ -3465,33 +3857,28 @@ fn decompress_mdf2_v2_frame(
                             ovf_ref[o + 3],
                         ])
                     };
-                    let rem = if k > 0 {
-                        if bit_cnt < k {
-                            if rem_pos + 4 <= rem_len {
-                                let w = u32::from_le_bytes([
-                                    rem_bytes[rem_pos],
-                                    rem_bytes[rem_pos + 1],
-                                    rem_bytes[rem_pos + 2],
-                                    rem_bytes[rem_pos + 3],
-                                ]) as u64;
-                                bit_buf |= w << bit_cnt;
-                                bit_cnt += 32;
-                                rem_pos += 4;
-                            } else {
-                                while bit_cnt < k && rem_pos < rem_len {
-                                    bit_buf |= (rem_bytes[rem_pos] as u64) << bit_cnt;
-                                    bit_cnt += 8;
-                                    rem_pos += 1;
-                                }
+                    if bit_cnt < 24 {
+                        if rem_pos + 4 <= rem_len {
+                            let w = u32::from_le_bytes([
+                                rem_bytes[rem_pos],
+                                rem_bytes[rem_pos + 1],
+                                rem_bytes[rem_pos + 2],
+                                rem_bytes[rem_pos + 3],
+                            ]) as u64;
+                            bit_buf |= w << bit_cnt;
+                            bit_cnt += 32;
+                            rem_pos += 4;
+                        } else {
+                            while bit_cnt < 24 && rem_pos < rem_len {
+                                bit_buf |= (rem_bytes[rem_pos] as u64) << bit_cnt;
+                                bit_cnt += 8;
+                                rem_pos += 1;
                             }
                         }
-                        let r = (bit_buf & ((1u64 << k) - 1)) as u32;
-                        bit_buf >>= k;
-                        bit_cnt -= k;
-                        r
-                    } else {
-                        0u32
-                    };
+                    }
+                    let rem = (bit_buf & ((1u64 << k) - 1)) as u32;
+                    bit_buf >>= k;
+                    bit_cnt = bit_cnt.saturating_sub(k);
 
                     let zz = (q << k) | rem;
                     let res = zigzag_decode_u32(zz) as u32;
