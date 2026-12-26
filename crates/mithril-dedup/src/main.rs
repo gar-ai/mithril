@@ -691,6 +691,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         num_permutations: args.permutations,
         ngram_size: args.ngram,
         verify_candidates: !args.no_verify,
+        ..Default::default()
     };
 
     let dedup = Deduplicator::new(config);

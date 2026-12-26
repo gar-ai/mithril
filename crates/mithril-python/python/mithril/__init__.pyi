@@ -27,24 +27,84 @@ class CheckpointCompressor:
     """Compresses and decompresses checkpoint data."""
 
     def __init__(self, config: Optional[CompressionConfig] = None) -> None: ...
-    def compress(self, data: bytes, dtype: str) -> bytes:
-        """Compress raw tensor data."""
+    def compress(
+        self, data: bytes, dtype: str, previous: Optional[bytes] = None
+    ) -> bytes:
+        """Compress raw tensor data (with optional XOR delta)."""
         ...
-    def decompress(self, data: bytes, dtype: str, original_size: int) -> bytes:
+    def compress_exponent_aligned(
+        self, data: bytes, dtype: str, entropy_bypass: bool = True
+    ) -> bytes:
+        """Compress standalone tensor data with ZipNN exponent alignment and optional entropy bypass."""
+        ...
+    def compress_with_delta_encoding(
+        self,
+        data: bytes,
+        dtype: str,
+        previous: Optional[bytes] = None,
+        encoding: str = "ordered_zigzag",
+        entropy_bypass: bool = True,
+    ) -> bytes:
+        """Compress tensor data with explicit delta encoding ('xor' or 'ordered_zigzag')."""
+        ...
+    def decompress(
+        self,
+        data: bytes,
+        dtype: str,
+        original_size: int,
+        previous: Optional[bytes] = None,
+    ) -> bytes:
         """Decompress to original tensor data."""
         ...
 
 class DeltaCompressor:
     """Delta compression between checkpoints."""
 
-    def __init__(self) -> None: ...
+    def __init__(
+        self,
+        config: Optional[CompressionConfig] = None,
+        max_references: int = 10,
+        delta_encoding: str = "xor",
+        entropy_bypass: bool = False,
+    ) -> None: ...
+    @staticmethod
+    def for_training(
+        config: Optional[CompressionConfig] = None, max_references: int = 10
+    ) -> "DeltaCompressor":
+        """Create a delta compressor tuned for dense AdamW/SGD training updates."""
+        ...
     def compress_checkpoint(
-        self, checkpoint_id: str, data: bytes
+        self, key: str, data: bytes, dtype: str = "bf16"
     ) -> Tuple[bytes, DeltaStats]:
         """Compress a checkpoint, using delta encoding if possible."""
         ...
-    def clear(self) -> None:
-        """Clear the reference checkpoint."""
+    def compress_with_trajectory(
+        self,
+        key: str,
+        data: bytes,
+        reference_key: str,
+        prev2_key: Optional[str] = None,
+        dtype: str = "bf16",
+    ) -> Tuple[bytes, DeltaStats]:
+        """Compress a checkpoint with 2-step ULPack adaptive trajectory prediction."""
+        ...
+    def decompress_checkpoint(
+        self,
+        data: bytes,
+        original_size: int,
+        reference_key: Optional[str] = None,
+        dtype: str = "bf16",
+    ) -> bytes: ...
+    def decompress_checkpoint_trajectory(
+        self,
+        data: bytes,
+        original_size: int,
+        reference_key: Optional[str] = None,
+        prev2_key: Optional[str] = None,
+        dtype: str = "bf16",
+    ) -> bytes: ...
+    def clear_references(self) -> None:
+        """Clear all stored reference checkpoints."""
         ...
 
 class DeltaStats:
@@ -152,15 +212,21 @@ class DedupConfig:
 
     def __init__(
         self,
-        num_permutations: int = 128,
         threshold: float = 0.85,
-        num_bands: Optional[int] = None,
-        rows_per_band: Optional[int] = None,
+        num_permutations: int = 128,
+        ngram_size: int = 5,
+        strategy: str = "simd_linear",
     ) -> None: ...
+    @staticmethod
+    def with_threshold(threshold: float) -> "DedupConfig": ...
     @property
     def num_permutations(self) -> int: ...
     @property
     def threshold(self) -> float: ...
+    @property
+    def ngram_size(self) -> int: ...
+    @property
+    def strategy(self) -> str: ...
 
 class Deduplicator:
     """Text deduplication using MinHash/LSH."""

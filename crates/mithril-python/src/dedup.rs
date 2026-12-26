@@ -2,7 +2,7 @@
 
 use mithril_dedup::{
     DedupConfig, DedupResult, DedupStats, Deduplicator, HybridConfig, HybridDeduplicator,
-    MockBackend, SemanticConfig, SemanticDeduplicator,
+    MinHashStrategy, MockBackend, SemanticConfig, SemanticDeduplicator,
 };
 use pyo3::prelude::*;
 use std::collections::HashMap;
@@ -14,6 +14,28 @@ pub struct PyDedupConfig {
     inner: DedupConfig,
 }
 
+fn parse_minhash_strategy(strategy: &str) -> PyResult<MinHashStrategy> {
+    match strategy.to_lowercase().as_str() {
+        "simd" | "simd_linear" | "linear" => Ok(MinHashStrategy::SimdLinear),
+        "oph" | "one_permutation" | "one_permutation_densified" => {
+            Ok(MinHashStrategy::OnePermutationDensified)
+        }
+        "super" | "super_minhash" | "superminhash" => Ok(MinHashStrategy::SuperMinHash),
+        _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "Unknown MinHash strategy: '{}'. Supported: simd_linear, oph, super_minhash",
+            strategy
+        ))),
+    }
+}
+
+fn strategy_to_str(strategy: MinHashStrategy) -> &'static str {
+    match strategy {
+        MinHashStrategy::SimdLinear => "simd_linear",
+        MinHashStrategy::OnePermutationDensified => "oph",
+        MinHashStrategy::SuperMinHash => "super_minhash",
+    }
+}
+
 #[pymethods]
 impl PyDedupConfig {
     /// Create a new dedup config.
@@ -22,20 +44,28 @@ impl PyDedupConfig {
     ///     threshold: Similarity threshold (0.0-1.0). Default: 0.85
     ///     num_permutations: Number of MinHash permutations. Default: 128
     ///     ngram_size: N-gram size for shingling. Default: 5
+    ///     strategy: MinHash algorithm ("simd_linear", "oph", or "super_minhash"). Default: "simd_linear"
     #[new]
-    #[pyo3(signature = (threshold=0.85, num_permutations=128, ngram_size=5))]
-    fn new(threshold: f64, num_permutations: usize, ngram_size: usize) -> PyResult<Self> {
+    #[pyo3(signature = (threshold=0.85, num_permutations=128, ngram_size=5, strategy="simd_linear"))]
+    fn new(
+        threshold: f64,
+        num_permutations: usize,
+        ngram_size: usize,
+        strategy: &str,
+    ) -> PyResult<Self> {
         if !(0.0..=1.0).contains(&threshold) {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "threshold must be between 0.0 and 1.0",
             ));
         }
+        let strategy = parse_minhash_strategy(strategy)?;
         Ok(Self {
             inner: DedupConfig {
                 threshold,
                 num_permutations,
                 ngram_size,
                 verify_candidates: true,
+                strategy,
             },
         })
     }
@@ -43,7 +73,7 @@ impl PyDedupConfig {
     /// Create config with just a threshold.
     #[staticmethod]
     fn with_threshold(threshold: f64) -> PyResult<Self> {
-        Self::new(threshold, 128, 5)
+        Self::new(threshold, 128, 5, "simd_linear")
     }
 
     #[getter]
@@ -61,10 +91,18 @@ impl PyDedupConfig {
         self.inner.ngram_size
     }
 
+    #[getter]
+    fn strategy(&self) -> &'static str {
+        strategy_to_str(self.inner.strategy)
+    }
+
     fn __repr__(&self) -> String {
         format!(
-            "DedupConfig(threshold={}, num_permutations={}, ngram_size={})",
-            self.inner.threshold, self.inner.num_permutations, self.inner.ngram_size
+            "DedupConfig(threshold={}, num_permutations={}, ngram_size={}, strategy='{}')",
+            self.inner.threshold,
+            self.inner.num_permutations,
+            self.inner.ngram_size,
+            strategy_to_str(self.inner.strategy)
         )
     }
 }

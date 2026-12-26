@@ -2,7 +2,7 @@
 
 use mithril_checkpoint::{
     compressed_safetensors, CheckpointCompressor, CompressionConfig, CompressionStats,
-    DeltaCompressor, DeltaStats, MstReader, MstWriter, OrbaxWriteStats, OrbaxWriter,
+    DeltaCompressor, DeltaEncoding, DeltaStats, MstReader, MstWriter, OrbaxWriteStats, OrbaxWriter,
     QuantizeConfig, QuantizeMethod, Quantizer,
 };
 use mithril_core::types::DType;
@@ -115,6 +115,39 @@ impl PyCheckpointCompressor {
         let dtype = parse_dtype(dtype)?;
         self.inner
             .compress_with_delta(data, dtype, previous)
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    }
+
+    /// Compress standalone tensor data with ZipNN-style exponent-aligned bit rotation
+    /// and optional Shannon-entropy bypass for incompressible mantissa planes.
+    #[pyo3(signature = (data, dtype, entropy_bypass=true))]
+    fn compress_exponent_aligned(
+        &self,
+        data: &[u8],
+        dtype: &str,
+        entropy_bypass: bool,
+    ) -> PyResult<Vec<u8>> {
+        let dtype = parse_dtype(dtype)?;
+        self.inner
+            .compress_exponent_aligned(data, dtype, entropy_bypass)
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    }
+
+    /// Compress tensor data with explicit delta encoding ("xor" or "ordered_zigzag")
+    /// and optional Shannon-entropy bypass for high-entropy mantissa planes.
+    #[pyo3(signature = (data, dtype, previous=None, encoding="ordered_zigzag", entropy_bypass=true))]
+    fn compress_with_delta_encoding(
+        &self,
+        data: &[u8],
+        dtype: &str,
+        previous: Option<&[u8]>,
+        encoding: &str,
+        entropy_bypass: bool,
+    ) -> PyResult<Vec<u8>> {
+        let dtype = parse_dtype(dtype)?;
+        let encoding = parse_delta_encoding(encoding)?;
+        self.inner
+            .compress_with_delta_encoding(data, dtype, previous, encoding, entropy_bypass)
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
@@ -275,6 +308,20 @@ impl PyCompressionStats {
     }
 }
 
+/// Parse delta encoding string to DeltaEncoding enum.
+fn parse_delta_encoding(encoding: &str) -> PyResult<DeltaEncoding> {
+    match encoding.to_lowercase().as_str() {
+        "xor" => Ok(DeltaEncoding::Xor),
+        "ordered_zigzag" | "zigzag" | "ulp" | "float_ordered_zigzag" => {
+            Ok(DeltaEncoding::FloatOrderedZigZag)
+        }
+        _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "Unknown delta encoding: '{}'. Supported: xor, ordered_zigzag",
+            encoding
+        ))),
+    }
+}
+
 /// Parse dtype string to DType enum.
 fn parse_dtype(dtype: &str) -> PyResult<DType> {
     match dtype.to_lowercase().as_str() {
@@ -376,14 +423,38 @@ impl PyDeltaCompressor {
     /// Args:
     ///     config: Optional compression configuration. If None, uses default settings.
     ///     max_references: Maximum number of references to keep (default 10).
+    ///     delta_encoding: Delta mode ("xor" or "ordered_zigzag", default "xor").
+    ///     entropy_bypass: Skip zstd on high-entropy mantissa planes (default False).
     #[new]
-    #[pyo3(signature = (config=None, max_references=10))]
-    fn new(config: Option<PyCompressionConfig>, max_references: usize) -> Self {
+    #[pyo3(signature = (config=None, max_references=10, delta_encoding="xor", entropy_bypass=false))]
+    fn new(
+        config: Option<PyCompressionConfig>,
+        max_references: usize,
+        delta_encoding: &str,
+        entropy_bypass: bool,
+    ) -> PyResult<Self> {
+        let encoding = parse_delta_encoding(delta_encoding)?;
         let inner = match config {
-            Some(cfg) => DeltaCompressor::new(cfg.inner).with_max_references(max_references),
-            None => DeltaCompressor::default().with_max_references(max_references),
-        };
-        Self { inner }
+            Some(cfg) => DeltaCompressor::new(cfg.inner),
+            None => DeltaCompressor::default(),
+        }
+        .with_max_references(max_references)
+        .with_delta_encoding(encoding)
+        .with_entropy_bypass(entropy_bypass);
+        Ok(Self { inner })
+    }
+
+    /// Create a delta compressor optimized for dense ML training updates (AdamW/SGD).
+    ///
+    /// Uses ULPack-style order-preserving IEEE-754 ULP ZigZag deltas + fused parallel
+    /// striped planes + Shannon-entropy bypass for incompressible mantissa planes.
+    #[staticmethod]
+    #[pyo3(signature = (config=None, max_references=10))]
+    fn for_training(config: Option<PyCompressionConfig>, max_references: usize) -> Self {
+        let cfg = config.map(|c| c.inner).unwrap_or_default();
+        Self {
+            inner: DeltaCompressor::for_training(cfg).with_max_references(max_references),
+        }
     }
 
     /// Compress a checkpoint with automatic delta encoding.
@@ -462,6 +533,40 @@ impl PyDeltaCompressor {
         let dtype = parse_dtype(dtype)?;
         self.inner
             .decompress_checkpoint(data, original_size, reference_key, dtype)
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    }
+
+    /// Compress a checkpoint using 2-step ULPack adaptive trajectory prediction.
+    #[pyo3(signature = (key, data, reference_key, prev2_key=None, dtype="bf16"))]
+    fn compress_with_trajectory(
+        &mut self,
+        key: &str,
+        data: &[u8],
+        reference_key: &str,
+        prev2_key: Option<&str>,
+        dtype: &str,
+    ) -> PyResult<(Vec<u8>, PyDeltaStats)> {
+        let dtype = parse_dtype(dtype)?;
+        let (compressed, stats) = self
+            .inner
+            .compress_with_trajectory(key, data, reference_key, prev2_key, dtype)
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        Ok((compressed, stats.into()))
+    }
+
+    /// Decompress a checkpoint compressed with `compress_with_trajectory`.
+    #[pyo3(signature = (data, original_size, reference_key=None, prev2_key=None, dtype="bf16"))]
+    fn decompress_checkpoint_trajectory(
+        &self,
+        data: &[u8],
+        original_size: usize,
+        reference_key: Option<&str>,
+        prev2_key: Option<&str>,
+        dtype: &str,
+    ) -> PyResult<Vec<u8>> {
+        let dtype = parse_dtype(dtype)?;
+        self.inner
+            .decompress_checkpoint_trajectory(data, original_size, reference_key, prev2_key, dtype)
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 

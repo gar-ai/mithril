@@ -59,6 +59,7 @@ pub use semantic::{
     cosine_similarity, EmbeddingBackend, HnswConfig, HnswIndex, HnswMatch, MockBackend,
     SemanticConfig, SemanticDeduplicator, SemanticError, SemanticIndex, SemanticMatch,
 };
+pub use minhash::MinHashStrategy;
 pub use streaming::{
     deduplicate_jsonl, deduplicate_jsonl_with_threshold, deduplicate_parquet, CumulativeStats,
     IncrementalIndex, StreamingConfig, StreamingProcessor, StreamingStats,
@@ -75,6 +76,8 @@ pub struct DedupConfig {
     pub ngram_size: usize,
     /// Whether to verify candidates with exact MinHash similarity.
     pub verify_candidates: bool,
+    /// MinHash signature generation strategy (`SimdLinear`, `OnePermutationDensified`, `SuperMinHash`).
+    pub strategy: MinHashStrategy,
 }
 
 impl Default for DedupConfig {
@@ -84,6 +87,7 @@ impl Default for DedupConfig {
             num_permutations: DEFAULT_NUM_PERMUTATIONS,
             ngram_size: DEFAULT_NGRAM_SIZE,
             verify_candidates: true,
+            strategy: MinHashStrategy::default(),
         }
     }
 }
@@ -96,6 +100,13 @@ impl DedupConfig {
             threshold,
             ..Default::default()
         }
+    }
+
+    /// Select the MinHash signature generation strategy.
+    #[must_use]
+    pub fn with_strategy(mut self, strategy: MinHashStrategy) -> Self {
+        self.strategy = strategy;
+        self
     }
 }
 
@@ -161,7 +172,9 @@ impl Deduplicator {
     /// Create a new deduplicator with the given configuration.
     #[must_use]
     pub fn new(config: DedupConfig) -> Self {
-        let hasher = MinHasher::new(config.num_permutations).with_ngram_size(config.ngram_size);
+        let hasher = MinHasher::new(config.num_permutations)
+            .with_ngram_size(config.ngram_size)
+            .with_strategy(config.strategy);
 
         Self { config, hasher }
     }

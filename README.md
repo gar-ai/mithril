@@ -12,25 +12,28 @@ Training large models produces enormous checkpoints every N steps. Mithril explo
 
 ## Key Features
 
-- **Checkpoint compression** -- Byte grouping + zstd pipeline achieving 2.3 GiB/s throughput on bf16 weights
-- **Delta encoding** -- XOR between consecutive checkpoints yields 99.3% sparsity and 141x compression ratios
-- **Dataset deduplication** -- MinHash/LSH near-duplicate detection at 80K-100K+ docs/sec
+- **Checkpoint compression** -- ZipNN-style exponent-aligned bit rotation (`rotate_left(1)`), parallel striped per-plane zstd, and Shannon-entropy mantissa bypass achieving **1.99 GiB/s** standalone BF16 compression and **3.69 GiB/s** decompression
+- **Training-aware delta encoding** -- Order-preserving IEEE-754 ULP ZigZag deltas + adaptive 2-step ULPack momentum trajectory prediction for dense AdamW updates (**3.91x** on dense BF16 at **1.83 GiB/s**, **1.78x** on momentum-correlated FP32), plus 141x on sparse updates
+- **Dataset deduplication** -- Zero-alloc rolling shingling, SIMD universal MinHash / One-Permutation Hashing + Optimal Densification / SuperMinHash, and $O(B)$ boilerplate-safe LSH clustering at **1.6M–1.9M docs/sec**
 - **torch.compile caching** -- Manages TorchInductor and Triton compilation caches with content-addressable storage and LRU eviction
 - **Lossless guarantees** -- Every roundtrip is verified byte-for-byte identical
 - **Python bindings** -- Full API exposed via PyO3 with `maturin develop`
 
 ## Benchmarks
 
-All measurements on Apple M2, zstd level 3.
+All measurements on Apple Silicon, zstd level 3.
 
-### Throughput
+### Checkpoint Compression & Dense AdamW Deltas (20 MB Tensors, 100% Updated)
 
-| Operation | Throughput |
-|---|---|
-| Delta compress (33M bf16 params) | **2.32 GiB/s** |
-| Standalone compress (22M fp32 params) | **546 MiB/s** |
-| Decompress (33M bf16 params) | **609 MiB/s** |
-| XOR encode (256 MB) | **12.8 GiB/s** |
+| Workload | Legacy / Raw XOR | Mithril SOTA (`MDF1`) | Gain |
+|---|---|---|---|
+| Standalone BF16 (`ExpAligned` + entropy bypass) | 1.40x @ 243 MiB/s | **1.47x @ 1.99 GiB/s** | **8.4x faster, 4.8% smaller** |
+| Dense AdamW BF16 delta (`OrderedZigZag` + bypass) | 3.15x @ 223 MiB/s | **3.91x @ 1.83 GiB/s** | **8.4x faster, 19.4% smaller** |
+| Dense AdamW BF16 decompress | — | **3.69 GiB/s** | 100% bit-exact |
+| Dense AdamW FP16 delta (`OrderedZigZag` + bypass) | 1.98x | **2.25x** | **12.0% smaller** |
+| Dense AdamW FP32 delta (`OrderedZigZag` + bypass) | 1.58x @ 344 MiB/s | **1.65x @ 2.09 GiB/s** | **6.2x faster, 4.5% smaller** |
+| 2-step AdamW Momentum FP32 (`ULPack` trajectory) | 1.53x (XOR) / 1.60x (1-step) | **1.78x @ 1.38 GiB/s** | **14.5% smaller than XOR** |
+| Sparse 0.5% BF16 delta (33M params / 66 MB) | 904 MiB/s | **1.65 GiB/s** | **1.87x faster** |
 
 ### Hero Demo -- 256 MB bf16 Synthetic Model (10 Training Steps)
 
@@ -51,12 +54,15 @@ Delta steps achieve **99.3% storage savings**. All roundtrips byte-for-byte iden
 | MiniLM-L6 (22M) | Float32 | 1.2-2.2x | 141-142x |
 | BGE-Small-EN (33M) | Float16 | 1.2-2.2x | 141-142x |
 
-### Dataset Deduplication
+### Dataset Deduplication (`dedup_bench`, 128 Permutations)
 
-| Dataset | Throughput | Duplicates Found |
-|---|---|---|
-| CC News | 80K-100K+ docs/sec | ~15% |
-| AG News | 80K-100K+ docs/sec | ~0.8% |
+| Benchmark | Baseline | Optimized | Speedup |
+|---|---|---|---|
+| `minhash/signature_128` (23w, `SimdLinear` / `OPH+OD`) | 5.47 µs | **1.46 µs / 1.01 µs** | **3.76x / 5.40x** |
+| `minhash/signature_128_long_500w` (`SimdLinear` / `SuperMinHash` / `OPH+OD`) | — | **35.6 µs / 22.6 µs / 9.8 µs** | **$O(|T| + k)$** |
+| `lsh/insert_1000` | 1.00 ms | **287.6 µs** | **3.48x** |
+| `dedup_pipeline/10000` (30% duplicates) | 411K docs/sec | **1.61M docs/sec** | **3.92x** |
+| `throughput/10k_docs` | 337K docs/sec | **1.90M docs/sec** | **5.64x** |
 
 ## Quick Start
 
@@ -89,19 +95,20 @@ import mithril
 config = mithril.CompressionConfig(zstd_level=3, byte_grouping=True)
 compressor = mithril.CheckpointCompressor(config)
 
-# Compress raw tensor bytes with dtype-aware byte grouping
-compressed = compressor.compress(raw_bytes, "bf16")
+# Compress raw tensor bytes with ZipNN exponent alignment + mantissa entropy bypass
+compressed = compressor.compress_exponent_aligned(raw_bytes, "bf16", entropy_bypass=True)
 decompressed = compressor.decompress(compressed, "bf16", len(raw_bytes))
 assert decompressed == raw_bytes  # byte-for-byte identical
 
-# Delta compression between training steps
-delta = mithril.DeltaCompressor()
-_, stats1 = delta.compress_checkpoint("step_100", checkpoint_bytes)
-_, stats2 = delta.compress_checkpoint("step_200", checkpoint_bytes_v2)
-print(f"Delta ratio: {stats2.ratio:.0f}x, Sparsity: {stats2.sparsity:.1%}")
+# Delta compression tuned for dense AdamW/SGD training updates
+delta = mithril.DeltaCompressor.for_training()
+_, stats1 = delta.compress_checkpoint("step_100", checkpoint_bytes, dtype="bf16")
+_, stats2 = delta.compress_checkpoint("step_200", checkpoint_bytes_v2, dtype="bf16")
+print(f"Delta ratio: {stats2.ratio:.2f}x")
 
 # --- Dataset Deduplication ---
-config = mithril.DedupConfig(threshold=0.85)
+# strategy: "simd_linear" (default), "oph" (One-Permutation + Optimal Densification), or "super_minhash"
+config = mithril.DedupConfig(threshold=0.85, strategy="simd_linear")
 deduplicator = mithril.Deduplicator(config)
 result = deduplicator.deduplicate(["doc1", "doc1 copy", "doc2"])
 print(f"Keep: {result.keep_indices}")       # [0, 2]
@@ -129,15 +136,16 @@ let compressed = compressor.compress(&data, DType::BFloat16)?;
 let decompressed = compressor.decompress(&compressed, DType::BFloat16, data.len())?;
 assert_eq!(data, decompressed);
 
-// Delta compression across training steps
-let mut delta = DeltaCompressor::new(CompressionConfig::default());
-let (blob, stats) = delta.compress_checkpoint("step_0", &weights)?;
+// Dense AdamW/SGD training delta compression (ULPack Ordered-ZigZag + entropy bypass)
+let mut delta = DeltaCompressor::for_training(CompressionConfig::default());
+let (blob, stats) = delta.compress_checkpoint_with_dtype("step_0", &weights, DType::BFloat16)?;
 // ... after training step ...
-let (blob2, stats2) = delta.compress_checkpoint("step_1", &weights_v2)?;
-// stats2.ratio will be ~141x for small weight updates
+let (blob2, stats2) = delta.compress_checkpoint_with_dtype("step_1", &weights_v2, DType::BFloat16)?;
+// Or 2-step momentum trajectory prediction when step_0 and step_1 are both stored:
+let (blob3, stats3) = delta.compress_with_trajectory("step_2", &weights_v3, "step_1", Some("step_0"), DType::BFloat16)?;
 
-// Dataset deduplication
-let config = DedupConfig::default().with_threshold(0.85);
+// Dataset deduplication (SimdLinear, OnePermutationDensified, or SuperMinHash)
+let config = DedupConfig::with_threshold(0.85);
 let dedup = Deduplicator::new(config);
 let result = dedup.deduplicate_texts(&["doc1", "doc2", "doc1 copy"]);
 println!("Unique: {:?}", result.keep_indices);
