@@ -7,6 +7,7 @@ use mithril_checkpoint::{
 };
 use mithril_core::types::DType;
 use pyo3::prelude::*;
+use pyo3::types::PyBytes;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -111,44 +112,66 @@ impl PyCheckpointCompressor {
     ///     # Subsequent checkpoints (with delta, 10-70x compression)
     ///     compressed = compressor.compress(current, "bf16", previous=prev_data)
     #[pyo3(signature = (data, dtype, previous=None))]
-    fn compress(&self, data: &[u8], dtype: &str, previous: Option<&[u8]>) -> PyResult<Vec<u8>> {
+    fn compress<'py>(
+        &self,
+        py: Python<'py>,
+        data: &[u8],
+        dtype: &str,
+        previous: Option<&[u8]>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
         let dtype = parse_dtype(dtype)?;
-        self.inner
-            .compress_with_delta(data, dtype, previous)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        let result = py
+            .allow_threads(|| self.inner.compress_with_delta(data, dtype, previous))
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        Ok(PyBytes::new(py, &result))
     }
 
     /// Compress standalone tensor data with ZipNN-style exponent-aligned bit rotation
     /// and optional Shannon-entropy bypass for incompressible mantissa planes.
     #[pyo3(signature = (data, dtype, entropy_bypass=true))]
-    fn compress_exponent_aligned(
+    fn compress_exponent_aligned<'py>(
         &self,
+        py: Python<'py>,
         data: &[u8],
         dtype: &str,
         entropy_bypass: bool,
-    ) -> PyResult<Vec<u8>> {
+    ) -> PyResult<Bound<'py, PyBytes>> {
         let dtype = parse_dtype(dtype)?;
-        self.inner
-            .compress_exponent_aligned(data, dtype, entropy_bypass)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        let result = py
+            .allow_threads(|| {
+                self.inner
+                    .compress_exponent_aligned(data, dtype, entropy_bypass)
+            })
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        Ok(PyBytes::new(py, &result))
     }
 
     /// Compress tensor data with explicit delta encoding ("xor" or "ordered_zigzag")
     /// and optional Shannon-entropy bypass for high-entropy mantissa planes.
     #[pyo3(signature = (data, dtype, previous=None, encoding="ordered_zigzag", entropy_bypass=true))]
-    fn compress_with_delta_encoding(
+    fn compress_with_delta_encoding<'py>(
         &self,
+        py: Python<'py>,
         data: &[u8],
         dtype: &str,
         previous: Option<&[u8]>,
         encoding: &str,
         entropy_bypass: bool,
-    ) -> PyResult<Vec<u8>> {
+    ) -> PyResult<Bound<'py, PyBytes>> {
         let dtype = parse_dtype(dtype)?;
         let encoding = parse_delta_encoding(encoding)?;
-        self.inner
-            .compress_with_delta_encoding(data, dtype, previous, encoding, entropy_bypass)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        let result = py
+            .allow_threads(|| {
+                self.inner.compress_with_delta_encoding(
+                    data,
+                    dtype,
+                    previous,
+                    encoding,
+                    entropy_bypass,
+                )
+            })
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        Ok(PyBytes::new(py, &result))
     }
 
     /// Decompress tensor data.
@@ -163,17 +186,22 @@ impl PyCheckpointCompressor {
     /// Returns:
     ///     Decompressed bytes matching original tensor data
     #[pyo3(signature = (data, dtype, original_size, previous=None))]
-    fn decompress(
+    fn decompress<'py>(
         &self,
+        py: Python<'py>,
         data: &[u8],
         dtype: &str,
         original_size: usize,
         previous: Option<&[u8]>,
-    ) -> PyResult<Vec<u8>> {
+    ) -> PyResult<Bound<'py, PyBytes>> {
         let dtype = parse_dtype(dtype)?;
-        self.inner
-            .decompress_with_delta(data, dtype, original_size, previous)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        let result = py
+            .allow_threads(|| {
+                self.inner
+                    .decompress_with_delta(data, dtype, original_size, previous)
+            })
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        Ok(PyBytes::new(py, &result))
     }
 
     /// Compress raw bytes without byte grouping.
@@ -186,10 +214,11 @@ impl PyCheckpointCompressor {
     ///
     /// Returns:
     ///     Compressed bytes
-    fn compress_raw(&self, data: &[u8]) -> PyResult<Vec<u8>> {
-        self.inner
-            .compress_raw(data)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    fn compress_raw<'py>(&self, py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+        let result = py
+            .allow_threads(|| self.inner.compress_raw(data))
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        Ok(PyBytes::new(py, &result))
     }
 
     /// Decompress raw bytes without byte grouping.
@@ -200,10 +229,16 @@ impl PyCheckpointCompressor {
     ///
     /// Returns:
     ///     Decompressed bytes
-    fn decompress_raw(&self, data: &[u8], original_size: usize) -> PyResult<Vec<u8>> {
-        self.inner
-            .decompress_raw(data, original_size)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    fn decompress_raw<'py>(
+        &self,
+        py: Python<'py>,
+        data: &[u8],
+        original_size: usize,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let result = py
+            .allow_threads(|| self.inner.decompress_raw(data, original_size))
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        Ok(PyBytes::new(py, &result))
     }
 
     /// Calculate compression ratio.
@@ -236,17 +271,22 @@ impl PyCheckpointCompressor {
     /// Example:
     ///     config = mithril.QuantizeConfig(method="int8")
     ///     compressed = compressor.compress_quantized(data, "bf16", [1000], config)
-    fn compress_quantized(
+    fn compress_quantized<'py>(
         &self,
+        py: Python<'py>,
         data: &[u8],
         dtype: &str,
         shape: Vec<usize>,
         quantize_config: PyQuantizeConfig,
-    ) -> PyResult<Vec<u8>> {
+    ) -> PyResult<Bound<'py, PyBytes>> {
         let dtype = parse_dtype(dtype)?;
-        self.inner
-            .compress_quantized(data, dtype, shape, &quantize_config.inner)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        let result = py
+            .allow_threads(|| {
+                self.inner
+                    .compress_quantized(data, dtype, shape, &quantize_config.inner)
+            })
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        Ok(PyBytes::new(py, &result))
     }
 
     /// Decompress and dequantize tensor data.
@@ -257,11 +297,17 @@ impl PyCheckpointCompressor {
     ///
     /// Returns:
     ///     Dequantized tensor bytes in the target dtype
-    fn decompress_dequantized(&self, data: &[u8], dtype: &str) -> PyResult<Vec<u8>> {
+    fn decompress_dequantized<'py>(
+        &self,
+        py: Python<'py>,
+        data: &[u8],
+        dtype: &str,
+    ) -> PyResult<Bound<'py, PyBytes>> {
         let dtype = parse_dtype(dtype)?;
-        self.inner
-            .decompress_dequantized(data, dtype)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        let result = py
+            .allow_threads(|| self.inner.decompress_dequantized(data, dtype))
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        Ok(PyBytes::new(py, &result))
     }
 
     fn __repr__(&self) -> String {
@@ -470,18 +516,18 @@ impl PyDeltaCompressor {
     /// Returns:
     ///     Tuple of (compressed_bytes, DeltaStats)
     #[pyo3(signature = (key, data, dtype="bf16"))]
-    fn compress_checkpoint(
+    fn compress_checkpoint<'py>(
         &mut self,
+        py: Python<'py>,
         key: &str,
         data: &[u8],
         dtype: &str,
-    ) -> PyResult<(Vec<u8>, PyDeltaStats)> {
+    ) -> PyResult<(Bound<'py, PyBytes>, PyDeltaStats)> {
         let dtype = parse_dtype(dtype)?;
-        let (compressed, stats) = self
-            .inner
-            .compress_checkpoint_with_dtype(key, data, dtype)
+        let (compressed, stats) = py
+            .allow_threads(|| self.inner.compress_checkpoint_with_dtype(key, data, dtype))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-        Ok((compressed, stats.into()))
+        Ok((PyBytes::new(py, &compressed), stats.into()))
     }
 
     /// Compress a checkpoint with a specific reference.
@@ -497,19 +543,22 @@ impl PyDeltaCompressor {
     /// Returns:
     ///     Tuple of (compressed_bytes, DeltaStats)
     #[pyo3(signature = (key, data, reference_key, dtype="bf16"))]
-    fn compress_with_reference(
+    fn compress_with_reference<'py>(
         &mut self,
+        py: Python<'py>,
         key: &str,
         data: &[u8],
         reference_key: &str,
         dtype: &str,
-    ) -> PyResult<(Vec<u8>, PyDeltaStats)> {
+    ) -> PyResult<(Bound<'py, PyBytes>, PyDeltaStats)> {
         let dtype = parse_dtype(dtype)?;
-        let (compressed, stats) = self
-            .inner
-            .compress_with_reference(key, data, reference_key, dtype)
+        let (compressed, stats) = py
+            .allow_threads(|| {
+                self.inner
+                    .compress_with_reference(key, data, reference_key, dtype)
+            })
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-        Ok((compressed, stats.into()))
+        Ok((PyBytes::new(py, &compressed), stats.into()))
     }
 
     /// Decompress a checkpoint.
@@ -523,51 +572,69 @@ impl PyDeltaCompressor {
     /// Returns:
     ///     Decompressed bytes
     #[pyo3(signature = (data, original_size, reference_key=None, dtype="bf16"))]
-    fn decompress_checkpoint(
+    fn decompress_checkpoint<'py>(
         &self,
+        py: Python<'py>,
         data: &[u8],
         original_size: usize,
         reference_key: Option<&str>,
         dtype: &str,
-    ) -> PyResult<Vec<u8>> {
+    ) -> PyResult<Bound<'py, PyBytes>> {
         let dtype = parse_dtype(dtype)?;
-        self.inner
-            .decompress_checkpoint(data, original_size, reference_key, dtype)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        let result = py
+            .allow_threads(|| {
+                self.inner
+                    .decompress_checkpoint(data, original_size, reference_key, dtype)
+            })
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        Ok(PyBytes::new(py, &result))
     }
 
     /// Compress a checkpoint using 2-step ULPack adaptive trajectory prediction.
     #[pyo3(signature = (key, data, reference_key, prev2_key=None, dtype="bf16"))]
-    fn compress_with_trajectory(
+    fn compress_with_trajectory<'py>(
         &mut self,
+        py: Python<'py>,
         key: &str,
         data: &[u8],
         reference_key: &str,
         prev2_key: Option<&str>,
         dtype: &str,
-    ) -> PyResult<(Vec<u8>, PyDeltaStats)> {
+    ) -> PyResult<(Bound<'py, PyBytes>, PyDeltaStats)> {
         let dtype = parse_dtype(dtype)?;
-        let (compressed, stats) = self
-            .inner
-            .compress_with_trajectory(key, data, reference_key, prev2_key, dtype)
+        let (compressed, stats) = py
+            .allow_threads(|| {
+                self.inner
+                    .compress_with_trajectory(key, data, reference_key, prev2_key, dtype)
+            })
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-        Ok((compressed, stats.into()))
+        Ok((PyBytes::new(py, &compressed), stats.into()))
     }
 
     /// Decompress a checkpoint compressed with `compress_with_trajectory`.
     #[pyo3(signature = (data, original_size, reference_key=None, prev2_key=None, dtype="bf16"))]
-    fn decompress_checkpoint_trajectory(
+    fn decompress_checkpoint_trajectory<'py>(
         &self,
+        py: Python<'py>,
         data: &[u8],
         original_size: usize,
         reference_key: Option<&str>,
         prev2_key: Option<&str>,
         dtype: &str,
-    ) -> PyResult<Vec<u8>> {
+    ) -> PyResult<Bound<'py, PyBytes>> {
         let dtype = parse_dtype(dtype)?;
-        self.inner
-            .decompress_checkpoint_trajectory(data, original_size, reference_key, prev2_key, dtype)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        let result = py
+            .allow_threads(|| {
+                self.inner.decompress_checkpoint_trajectory(
+                    data,
+                    original_size,
+                    reference_key,
+                    prev2_key,
+                    dtype,
+                )
+            })
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        Ok(PyBytes::new(py, &result))
     }
 
     /// Store a reference checkpoint for future delta encoding.
@@ -779,10 +846,9 @@ impl PyOrbaxWriter {
     ///
     /// Returns:
     ///     OrbaxWriteStats with write statistics.
-    fn write(&self, path: &str) -> PyResult<PyOrbaxWriteStats> {
+    fn write(&self, py: Python<'_>, path: &str) -> PyResult<PyOrbaxWriteStats> {
         let path = PathBuf::from(path);
-        self.inner
-            .write(&path)
+        py.allow_threads(|| self.inner.write(&path))
             .map(|stats| stats.into())
             .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))
     }
@@ -989,15 +1055,20 @@ impl PyQuantizer {
     /// Returns:
     ///     Serialized quantized tensor bytes (includes metadata for dequantization)
     #[pyo3(signature = (data, shape=None))]
-    fn quantize_bf16(&self, data: &[u8], shape: Option<Vec<usize>>) -> PyResult<Vec<u8>> {
+    fn quantize_bf16<'py>(
+        &self,
+        py: Python<'py>,
+        data: &[u8],
+        shape: Option<Vec<usize>>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
         let shape = shape.unwrap_or_else(|| vec![data.len() / 2]);
-        let quantized = self
-            .inner
-            .quantize_bf16_with_shape(data, shape)
+        let bytes = py
+            .allow_threads(|| {
+                let quantized = self.inner.quantize_bf16_with_shape(data, shape)?;
+                quantized.to_bytes()
+            })
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-        quantized
-            .to_bytes()
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        Ok(PyBytes::new(py, &bytes))
     }
 
     /// Quantize fp16 tensor data.
@@ -1009,15 +1080,20 @@ impl PyQuantizer {
     /// Returns:
     ///     Serialized quantized tensor bytes
     #[pyo3(signature = (data, shape=None))]
-    fn quantize_fp16(&self, data: &[u8], shape: Option<Vec<usize>>) -> PyResult<Vec<u8>> {
+    fn quantize_fp16<'py>(
+        &self,
+        py: Python<'py>,
+        data: &[u8],
+        shape: Option<Vec<usize>>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
         let shape = shape.unwrap_or_else(|| vec![data.len() / 2]);
-        let quantized = self
-            .inner
-            .quantize_fp16_with_shape(data, shape)
+        let bytes = py
+            .allow_threads(|| {
+                let quantized = self.inner.quantize_fp16_with_shape(data, shape)?;
+                quantized.to_bytes()
+            })
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-        quantized
-            .to_bytes()
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        Ok(PyBytes::new(py, &bytes))
     }
 
     /// Quantize fp32 tensor data.
@@ -1029,15 +1105,20 @@ impl PyQuantizer {
     /// Returns:
     ///     Serialized quantized tensor bytes
     #[pyo3(signature = (data, shape=None))]
-    fn quantize_fp32(&self, data: &[u8], shape: Option<Vec<usize>>) -> PyResult<Vec<u8>> {
+    fn quantize_fp32<'py>(
+        &self,
+        py: Python<'py>,
+        data: &[u8],
+        shape: Option<Vec<usize>>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
         let shape = shape.unwrap_or_else(|| vec![data.len() / 4]);
-        let quantized = self
-            .inner
-            .quantize_fp32_with_shape(data, shape)
+        let bytes = py
+            .allow_threads(|| {
+                let quantized = self.inner.quantize_fp32_with_shape(data, shape)?;
+                quantized.to_bytes()
+            })
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-        quantized
-            .to_bytes()
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        Ok(PyBytes::new(py, &bytes))
     }
 
     /// Dequantize to bf16 bytes.
@@ -1047,12 +1128,18 @@ impl PyQuantizer {
     ///
     /// Returns:
     ///     Dequantized bf16 bytes
-    fn dequantize_to_bf16(&self, data: &[u8]) -> PyResult<Vec<u8>> {
-        let quantized = mithril_checkpoint::QuantizedTensor::from_bytes(data)
+    fn dequantize_to_bf16<'py>(
+        &self,
+        py: Python<'py>,
+        data: &[u8],
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let bytes = py
+            .allow_threads(|| {
+                let quantized = mithril_checkpoint::QuantizedTensor::from_bytes(data)?;
+                self.inner.dequantize_to_bf16(&quantized)
+            })
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-        self.inner
-            .dequantize_to_bf16(&quantized)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        Ok(PyBytes::new(py, &bytes))
     }
 
     /// Dequantize to fp16 bytes.
@@ -1062,12 +1149,18 @@ impl PyQuantizer {
     ///
     /// Returns:
     ///     Dequantized fp16 bytes
-    fn dequantize_to_fp16(&self, data: &[u8]) -> PyResult<Vec<u8>> {
-        let quantized = mithril_checkpoint::QuantizedTensor::from_bytes(data)
+    fn dequantize_to_fp16<'py>(
+        &self,
+        py: Python<'py>,
+        data: &[u8],
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let bytes = py
+            .allow_threads(|| {
+                let quantized = mithril_checkpoint::QuantizedTensor::from_bytes(data)?;
+                self.inner.dequantize_to_fp16(&quantized)
+            })
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-        self.inner
-            .dequantize_to_fp16(&quantized)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        Ok(PyBytes::new(py, &bytes))
     }
 
     /// Dequantize to fp32 bytes.
@@ -1077,12 +1170,18 @@ impl PyQuantizer {
     ///
     /// Returns:
     ///     Dequantized fp32 bytes
-    fn dequantize_to_fp32(&self, data: &[u8]) -> PyResult<Vec<u8>> {
-        let quantized = mithril_checkpoint::QuantizedTensor::from_bytes(data)
+    fn dequantize_to_fp32<'py>(
+        &self,
+        py: Python<'py>,
+        data: &[u8],
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let bytes = py
+            .allow_threads(|| {
+                let quantized = mithril_checkpoint::QuantizedTensor::from_bytes(data)?;
+                self.inner.dequantize_to_fp32(&quantized)
+            })
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-        self.inner
-            .dequantize_to_fp32(&quantized)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        Ok(PyBytes::new(py, &bytes))
     }
 
     fn __repr__(&self) -> String {
@@ -1222,9 +1321,8 @@ impl PyMstWriter {
     ///
     /// Args:
     ///     path: Output file path
-    fn write(&self, path: &str) -> PyResult<()> {
-        self.inner
-            .write_file(path)
+    fn write(&self, py: Python<'_>, path: &str) -> PyResult<()> {
+        py.allow_threads(|| self.inner.write_file(path))
             .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))
     }
 
@@ -1340,22 +1438,31 @@ impl PyMstReader {
     ///
     /// Returns:
     ///     Decompressed tensor bytes
-    fn read_tensor(&self, name: &str) -> PyResult<Vec<u8>> {
-        let mut reader = self.inner.lock().unwrap();
-        reader
-            .read_tensor(name)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    fn read_tensor<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyBytes>> {
+        let bytes = py
+            .allow_threads(|| {
+                let mut reader = self.inner.lock().unwrap();
+                reader.read_tensor(name)
+            })
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        Ok(PyBytes::new(py, &bytes))
     }
 
     /// Read and decompress all tensors.
     ///
     /// Returns:
     ///     Dictionary mapping tensor names to decompressed bytes
-    fn read_all(&self) -> PyResult<HashMap<String, Vec<u8>>> {
-        let mut reader = self.inner.lock().unwrap();
-        reader
-            .read_all()
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    fn read_all<'py>(&self, py: Python<'py>) -> PyResult<HashMap<String, Bound<'py, PyBytes>>> {
+        let tensors = py
+            .allow_threads(|| {
+                let mut reader = self.inner.lock().unwrap();
+                reader.read_all()
+            })
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        Ok(tensors
+            .into_iter()
+            .map(|(k, v)| (k, PyBytes::new(py, &v)))
+            .collect())
     }
 
     /// Get file metadata.

@@ -39,52 +39,78 @@ fn mix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Fast word hash for shingling: inline wyhash-style mix for short words (<= 16 bytes),
-/// falling back to `xxh3_64` for longer tokens.
+/// Fast case-insensitive word hash for shingling (ASCII bytes lowercased inline with
+/// zero heap allocation; non-ASCII tokens are pre-lowercased by `for_each_word_bytes`).
 #[inline(always)]
-fn hash_word(bytes: &[u8]) -> u64 {
+fn hash_word_ascii_lower(bytes: &[u8]) -> u64 {
     let len = bytes.len();
     if len <= 8 {
         let mut v = 0u64;
         if len >= 4 {
-            let lo = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64;
+            let lo = u32::from_le_bytes([
+                bytes[0].to_ascii_lowercase(),
+                bytes[1].to_ascii_lowercase(),
+                bytes[2].to_ascii_lowercase(),
+                bytes[3].to_ascii_lowercase(),
+            ]) as u64;
             let hi = u32::from_le_bytes([
-                bytes[len - 4],
-                bytes[len - 3],
-                bytes[len - 2],
-                bytes[len - 1],
+                bytes[len - 4].to_ascii_lowercase(),
+                bytes[len - 3].to_ascii_lowercase(),
+                bytes[len - 2].to_ascii_lowercase(),
+                bytes[len - 1].to_ascii_lowercase(),
             ]) as u64;
             v = lo | (hi << 32);
         } else if len > 0 {
-            v = (bytes[0] as u64)
-                | ((bytes[len >> 1] as u64) << 8)
-                | ((bytes[len - 1] as u64) << 16);
+            v = (bytes[0].to_ascii_lowercase() as u64)
+                | ((bytes[len >> 1].to_ascii_lowercase() as u64) << 8)
+                | ((bytes[len - 1].to_ascii_lowercase() as u64) << 16);
         }
         mix64(v ^ (len as u64).wrapping_mul(ROLL_BASE))
     } else if len <= 16 {
         let lo = u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[0].to_ascii_lowercase(),
+            bytes[1].to_ascii_lowercase(),
+            bytes[2].to_ascii_lowercase(),
+            bytes[3].to_ascii_lowercase(),
+            bytes[4].to_ascii_lowercase(),
+            bytes[5].to_ascii_lowercase(),
+            bytes[6].to_ascii_lowercase(),
+            bytes[7].to_ascii_lowercase(),
         ]);
         let hi = u64::from_le_bytes([
-            bytes[len - 8],
-            bytes[len - 7],
-            bytes[len - 6],
-            bytes[len - 5],
-            bytes[len - 4],
-            bytes[len - 3],
-            bytes[len - 2],
-            bytes[len - 1],
+            bytes[len - 8].to_ascii_lowercase(),
+            bytes[len - 7].to_ascii_lowercase(),
+            bytes[len - 6].to_ascii_lowercase(),
+            bytes[len - 5].to_ascii_lowercase(),
+            bytes[len - 4].to_ascii_lowercase(),
+            bytes[len - 3].to_ascii_lowercase(),
+            bytes[len - 2].to_ascii_lowercase(),
+            bytes[len - 1].to_ascii_lowercase(),
         ]);
         mix64(lo.wrapping_mul(ROLL_BASE) ^ hi ^ (len as u64))
+    } else if len <= 64 {
+        let mut buf = [0u8; 64];
+        for (dst, &src) in buf[..len].iter_mut().zip(bytes.iter()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        xxh3_64(&buf[..len])
     } else {
-        xxh3_64(bytes)
+        let lowered: Vec<u8> = bytes.iter().map(u8::to_ascii_lowercase).collect();
+        xxh3_64(&lowered)
     }
+}
+
+/// Fast word hash alias for pre-lowercased or ASCII words.
+#[inline(always)]
+fn hash_word(bytes: &[u8]) -> u64 {
+    hash_word_ascii_lower(bytes)
 }
 
 /// Call `f` with the raw byte slice of each whitespace-delimited word in `text`.
 ///
-/// Uses a tight ASCII byte scanner for ASCII text (the overwhelming common case)
-/// and falls back seamlessly to `str::split_whitespace` if any non-ASCII byte is present.
+/// Uses a zero-allocation ASCII byte scanner for ASCII text (with inline ASCII
+/// lowercasing in `hash_word`) and falls back to Unicode `to_lowercase()` +
+/// `split_whitespace` when any non-ASCII byte is present.
 #[inline(always)]
 fn for_each_word_bytes<F: FnMut(&[u8])>(text: &str, mut f: F) {
     if text.is_ascii() {
@@ -104,7 +130,8 @@ fn for_each_word_bytes<F: FnMut(&[u8])>(text: &str, mut f: F) {
             }
         }
     } else {
-        for word in text.split_whitespace() {
+        let normalized = text.to_lowercase();
+        for word in normalized.split_whitespace() {
             f(word.as_bytes());
         }
     }
@@ -699,7 +726,7 @@ impl MinHasher {
         }
     }
 
-    /// Tokenize text into n-gram shingle hashes.
+    /// Tokenize text into n-gram shingle hashes (case-insensitive).
     #[must_use]
     pub fn tokenize(&self, text: &str) -> HashSet<u64> {
         let mut tokens = HashSet::new();
@@ -921,7 +948,11 @@ mod tests {
         let t2 = hasher.tokenize("prefix1 prefix2 alpha beta gamma delta epsilon");
         // Both contain the exact 5-gram "alpha beta gamma delta epsilon"
         let shared: Vec<_> = t1.intersection(&t2).collect();
-        assert_eq!(shared.len(), 1, "Rolling shingle hash must be position-invariant");
+        assert_eq!(
+            shared.len(),
+            1,
+            "Rolling shingle hash must be position-invariant"
+        );
     }
 
     #[test]
@@ -981,5 +1012,27 @@ mod tests {
                 "{strategy:?} Jaccard RMSE too high: {rmse:.4} (expected < 0.06)"
             );
         }
+    }
+
+    #[test]
+    fn test_minhash_case_insensitive() {
+        let hasher = MinHasher::new(128);
+        let sig_lower = hasher.signature_from_text("the quick brown fox jumps over the lazy dog");
+        let sig_upper = hasher.signature_from_text("THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG");
+        let sig_mixed = hasher.signature_from_text("The Quick Brown Fox Jumps Over The Lazy Dog");
+
+        assert_eq!(sig_lower, sig_upper);
+        assert_eq!(sig_lower, sig_mixed);
+        assert!((MinHasher::similarity(&sig_lower, &sig_upper) - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_minhash_whitespace_only_document() {
+        let hasher = MinHasher::new(128);
+        let sig_empty = hasher.signature_from_text("");
+        let sig_ws = hasher.signature_from_text("   \t\n  ");
+
+        assert_eq!(sig_empty, sig_ws);
+        assert!(sig_ws.values.iter().all(|&v| v == u64::MAX));
     }
 }

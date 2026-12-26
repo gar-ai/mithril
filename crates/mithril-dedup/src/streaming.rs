@@ -330,9 +330,12 @@ impl StreamingProcessor {
             },
         };
 
-        // Use zstd compression for smaller files
+        // Use zstd compression with direct bincode serialization (avoiding JSON array bloat)
         let mut encoder = zstd::Encoder::new(writer, 3)?;
-        serde_json::to_writer(&mut encoder, &index_data)?;
+        bincode::serialize_into(&mut encoder, &index_data).map_err(|e| IoError::Parse {
+            line: 0,
+            message: format!("bincode serialize error: {}", e),
+        })?;
         encoder.finish()?;
 
         Ok(())
@@ -358,7 +361,23 @@ impl StreamingProcessor {
         let reader = BufReader::new(file);
 
         let decoder = zstd::Decoder::new(reader)?;
-        let index_data: IncrementalIndex = serde_json::from_reader(decoder)?;
+        let mut decoded_reader = BufReader::new(decoder);
+
+        // Support loading both binary bincode format and legacy JSON-encoded `.mdi` files
+        let is_legacy_json = decoded_reader
+            .fill_buf()?
+            .iter()
+            .find(|&&b| !b.is_ascii_whitespace())
+            == Some(&b'{');
+
+        let index_data: IncrementalIndex = if is_legacy_json {
+            serde_json::from_reader(decoded_reader)?
+        } else {
+            bincode::deserialize_from(decoded_reader).map_err(|e| IoError::Parse {
+                line: 0,
+                message: format!("bincode deserialize error: {}", e),
+            })?
+        };
 
         if index_data.version != 1 {
             return Err(IoError::Parse {
@@ -805,5 +824,49 @@ mod tests {
             "Index file should be compressed, was {} bytes",
             file_size
         );
+
+        // Verify the decompressed payload is binary bincode (not JSON)
+        let raw_file = File::open(index_file.path()).unwrap();
+        let mut decoder = zstd::Decoder::new(raw_file).unwrap();
+        let mut first_byte = [0u8; 1];
+        std::io::Read::read_exact(&mut decoder, &mut first_byte).unwrap();
+        assert_ne!(
+            first_byte[0], b'{',
+            "Index should be serialized with bincode, not JSON"
+        );
+    }
+
+    #[test]
+    fn test_load_legacy_json_index() {
+        let index_file = NamedTempFile::new().unwrap();
+
+        let config = StreamingConfig::for_size(1_000);
+        let mut processor = StreamingProcessor::new(config.clone());
+        assert!(!processor.is_duplicate("Legacy document one"));
+        processor.stats.total = 1;
+        processor.stats.unique = 1;
+
+        // Write in legacy zstd-compressed JSON format
+        let legacy_data = IncrementalIndex {
+            version: 1,
+            config,
+            index: bincode_serialize(&processor.index).unwrap(),
+            cumulative_stats: CumulativeStats {
+                total_processed: 1,
+                total_unique: 1,
+                total_duplicates: 0,
+            },
+        };
+        let file = File::create(index_file.path()).unwrap();
+        let mut encoder = zstd::Encoder::new(file, 3).unwrap();
+        serde_json::to_writer(&mut encoder, &legacy_data).unwrap();
+        encoder.finish().unwrap();
+
+        // load_index should transparently load the legacy format
+        let mut loaded = StreamingProcessor::load_index(index_file.path()).unwrap();
+        assert_eq!(loaded.stats().total, 1);
+        assert_eq!(loaded.stats().unique, 1);
+        assert!(loaded.is_duplicate("Legacy document one"));
+        assert!(!loaded.is_duplicate("Brand new document"));
     }
 }
