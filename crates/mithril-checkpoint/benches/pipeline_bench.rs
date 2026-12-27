@@ -3,15 +3,19 @@
 //! Tests full compress/decompress at realistic model sizes.
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use mithril_checkpoint::compressed_safetensors::{CompressedSafetensors, MstReader, MstWriter};
 use mithril_checkpoint::delta::{
     compress_structured_delta, compress_structured_trajectory, decompress_structured_delta,
     decompress_structured_trajectory, DeltaEncoder, DeltaEncoding,
 };
+use mithril_checkpoint::formats::SafetensorsWriter;
 use mithril_checkpoint::pipeline::{CheckpointCompressor, CompressionConfig};
+use mithril_checkpoint::streaming::StreamingCompressor;
 use mithril_core::types::DType;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
+use tempfile::NamedTempFile;
 
 /// Generate synthetic bf16 weights with realistic distribution.
 fn generate_bf16_weights(rng: &mut StdRng, num_params: usize) -> Vec<u8> {
@@ -478,6 +482,93 @@ fn bench_dense_adamw_deltas(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_streaming_and_mst(c: &mut Criterion) {
+    let mut group = c.benchmark_group("streaming_and_mst");
+    group.sample_size(15);
+    let mut rng = StdRng::seed_from_u64(2026);
+
+    // 16 MB realistic BF16 tensor for streaming compression/decompression
+    let bf16_16mb = generate_bf16_weights(&mut rng, 8_000_000);
+    group.throughput(Throughput::Bytes(bf16_16mb.len() as u64));
+
+    group.bench_function("streaming_bf16_16mb_compress", |b| {
+        let mut sc =
+            StreamingCompressor::new(CompressionConfig::default()).with_exponent_aligned(true);
+        b.iter(|| {
+            let mut w = sc.begin(DType::BFloat16);
+            for chunk in bf16_16mb.chunks(256 * 1024) {
+                w.write_chunk(chunk).unwrap();
+            }
+            w.finish().unwrap()
+        });
+    });
+
+    let stream_compressed = {
+        let mut sc =
+            StreamingCompressor::new(CompressionConfig::default()).with_exponent_aligned(true);
+        let mut w = sc.begin(DType::BFloat16);
+        for chunk in bf16_16mb.chunks(256 * 1024) {
+            w.write_chunk(chunk).unwrap();
+        }
+        w.finish().unwrap()
+    };
+    eprintln!(
+        "[streaming bf16_16MB] ratio={:.2}x ({} B -> {} B)",
+        bf16_16mb.len() as f64 / stream_compressed.len() as f64,
+        bf16_16mb.len(),
+        stream_compressed.len()
+    );
+
+    group.bench_function("streaming_bf16_16mb_decompress", |b| {
+        b.iter(|| StreamingCompressor::decompress(&stream_compressed, DType::BFloat16).unwrap());
+    });
+
+    // Multi-tensor .safetensors -> .mst -> read_all benchmark (32 x 512 KB = 16 MB BF16)
+    let st_file = NamedTempFile::new().unwrap();
+    let mst_file = NamedTempFile::new().unwrap();
+    let mut st_writer = SafetensorsWriter::new();
+    for i in 0..32 {
+        let slice = &bf16_16mb[i * 500_000..(i + 1) * 500_000];
+        st_writer.add_tensor(
+            format!("layers.{i}.mlp.weight"),
+            slice.to_vec(),
+            DType::BFloat16,
+            vec![500, 500],
+        );
+    }
+    st_writer.write_file(st_file.path()).unwrap();
+
+    group.bench_function("mst_compress_file_32tensors_16mb", |b| {
+        b.iter(|| {
+            CompressedSafetensors::compress_file(
+                st_file.path(),
+                mst_file.path(),
+                CompressionConfig::default(),
+            )
+            .unwrap()
+        });
+    });
+
+    CompressedSafetensors::compress_file(
+        st_file.path(),
+        mst_file.path(),
+        CompressionConfig::default(),
+    )
+    .unwrap();
+
+    group.bench_function("mst_read_all_32tensors_16mb", |b| {
+        b.iter(|| {
+            let mut reader = MstReader::open(mst_file.path()).unwrap();
+            reader.read_all().unwrap()
+        });
+    });
+
+    // Also keep MstWriter imported cleanly
+    let _ = MstWriter::new();
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_standalone_compress,
@@ -486,5 +577,6 @@ criterion_group!(
     bench_decompress,
     bench_xor_chunk_sizes,
     bench_dense_adamw_deltas,
+    bench_streaming_and_mst,
 );
 criterion_main!(benches);

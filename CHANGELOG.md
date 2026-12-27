@@ -14,11 +14,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Branchless Chunk-Parallel Exponent-Conditioned Variable-$k$ Rice-Split + Dual-Context rANS (`MDF2` v2)** over order-preserving IEEE-754 ULP ZigZag deltas (`oa:W1587231161`, `arXiv:2610.14184`), conditioning $k(e_{\text{prev}})$ via fractional-$\log_2$ unbiased Shannon estimation
 - **6-point optimal $\alpha$-grid ULPack trajectory predictor** ($\alpha \in \{0, \frac{1}{4}, \frac{1}{2}, \frac{3}{4}, \frac{7}{8}, 1\}$): **2.00x @ 2.22 GiB/s** on 2-step momentum FP32, **5.00x @ 1.94 GiB/s** (`1.89 GiB/s` dec) on dense AdamW BF16, **2.79x** on dense FP16, **1.80x @ 2.66 GiB/s** on dense FP32
 - ZipNN-style exponent-aligned bit rotation + mantissa entropy bypass + true FP16 bit-plane split (`arXiv:2411.05239`): **1.52x @ 3.62 GiB/s** standalone BF16 (**13.4x faster** than legacy zstd) and **2.38 GiB/s** on sparse 33M BF16 deltas
+- **`MSTS` v2 structured streaming blocks (`streaming.rs`) & parallel `.mst` I/O (`compressed_safetensors.rs`)**: bounded 8 MiB parallel block batching using `MDF1` v2 8-way rANS + entropy bypass + parallel block decompression (**1.15 GiB/s** comp / **3.43 GiB/s** dec, **5.39x / 6.09x** faster, `1.45x` vs `1.38x` ratio, full `MSTS` v1 decode compatibility), plus single-pass sequential I/O + Rayon multi-tensor compression/decompression (**3.25x** write / **2.77x** `read_all` at **3.28 GiB/s**)
 
 #### mithril-dedup
 - Zero-allocation single-pass SWAR ASCII lowercasing + polynomial rolling shingling
 - Explicit **ARM64 NEON** (`vmlaq_u32`/`vminq_u32`) and runtime-dispatched **x86_64 AVX2** SIMD MinHash permutations (`387 ns` for 128 perms, **14.1x** faster), plus One-Permutation Hashing + Optimal Densification (`arXiv:1703.04664`) and SuperMinHash (`arXiv:1706.05698`)
 - Flat contiguous `u32` signature matrices, fused L1-hot band hashing, parallel verified open-addressed $O(B)$ LSH clustering, and zero-singleton `UnionFind::duplicate_clusters`: **5.28M–6.32M docs/sec** on 10k documents (**12.9x–18.8x** faster)
+- **Streaming JSONL/Parquet & Bloom LSH (`streaming.rs`, `lsh_bloom.rs`, `io.rs`)**: contiguous zero-per-line-alloc chunk reader, zero-DOM `serde::de::DeserializeSeed` + `IgnoredAny` JSONL field extraction, single-pass `Bloom::check_and_set` + band-parallel `LshBloomIndex::check_and_insert_batch` (`arXiv:1903.12525`, bit-exact parity with sequential processing), parallel `deduplicate_parquet`, and zero-clone `write_parquet_full` — **2.75M docs/sec** on 10k JSONL docs (**17.3x** faster than 159K docs/sec baseline)
+
+#### mithril-cache & mithril-core
+- Parallel Merkle-tree **BLAKE3 (`rayon` feature)** for payloads `>= 128 KiB` + zero-alloc stack hex encoding (`compute_address_1mb`: **6.60 GiB/s**, **5.27x** faster)
+- Zero-alloc stack-buffered `CacheKey::to_storage_key` (**205 ns**, **3.12x** faster) and single-alloc `to_bytes` roundtrip (**91.4 ns**, **4.57x** faster)
+- Slab-allocated intrusive doubly-linked `LruCache` with per-instance seeded fast hashing and $O(1)$ incremental `total_hits`: **3.07x–6.63x** faster across `put`/mixed workloads and **21.4x** faster `CacheManager::stats()` (**24.8 ns**)
+- Low-latency `ContentStore` with single-alloc shard paths, direct local I/O, and race-free unique atomic temp renames (+ `put_durable`): **19.37 GiB/s** 1 MB `get` (**5.88x**), **5.58 GiB/s** 1 MB `put` (**8.50x**), **12.5 µs** end-to-end `keygen_then_cas_lookup` (**5.60x**), **206 µs** `put+delete` (**23.8x**)
 
 #### mithril-python
 - Exposed `compress_exponent_aligned`, `DeltaCompressor.for_training()`, `MinHashStrategy` (`simd_linear` / `oph` / `super_minhash`), and GIL-releasing `py.allow_threads` + `PyBytes`

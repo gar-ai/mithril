@@ -59,19 +59,23 @@ use std::io::Write;
 use mithril_core::error::MithrilError;
 use mithril_core::types::DType;
 use mithril_core::Result;
+use rayon::prelude::*;
 
 use crate::bytegroup::{
     byte_group_bf16, byte_group_bf16_exponent_aligned, byte_group_fp32,
     byte_group_fp32_exponent_aligned, byte_ungroup_bf16, byte_ungroup_bf16_exponent_aligned,
     byte_ungroup_fp32, byte_ungroup_fp32_exponent_aligned,
 };
+use crate::delta::{
+    compress_structured_delta, decompress_structured_delta, is_structured_frame, DeltaEncoding,
+};
 use crate::pipeline::CompressionConfig;
 
 /// Default block size for streaming compression (1 MB).
 ///
-/// Each block is byte-grouped independently before being fed to zstd. Larger
-/// blocks amortise the overhead of per-block grouping but increase peak memory.
-/// 1 MB is a good balance for modern hardware.
+/// Each block is compressed independently in `MSTS` v2 (`MDF1` v2 8-way rANS + entropy bypass)
+/// or byte-grouped per block in `MSTS` v1 (zstd). 1 MB keeps peak memory bounded while
+/// enabling multi-core parallel block decompression.
 const DEFAULT_BLOCK_SIZE: usize = 1024 * 1024;
 
 /// Header magic bytes identifying a streaming-compressed checkpoint.
@@ -80,8 +84,15 @@ const DEFAULT_BLOCK_SIZE: usize = 1024 * 1024;
 /// output so that the correct decompression path is chosen.
 const STREAMING_MAGIC: &[u8; 4] = b"MSTS"; // Mithril STreaming
 
-/// Header version.
+/// Legacy header version (single zstd stream of byte-grouped blocks).
 const HEADER_VERSION: u8 = 1;
+
+/// Structured block header version (independent `MDF1` v2 8-way rANS + entropy bypass
+/// blocks with parallel decompression).
+const HEADER_VERSION_V2: u8 = 2;
+
+/// Minimum block size in bytes to emit an `MDF1` v2 structured frame in `MSTS` v2.
+const MIN_STRUCTURED_BLOCK_BYTES: usize = 4096;
 
 /// Header size in bytes.
 ///
@@ -119,13 +130,16 @@ pub struct StreamingCompressor {
 impl StreamingCompressor {
     /// Create a new streaming compressor with the given configuration.
     ///
-    /// Uses the default block size of 1 MB.
+    /// Uses the default block size of 1 MB and enables ZipNN exponent-aligned
+    /// structured blocks (`MSTS` v2: 8-way rANS + entropy bypass) when `config.byte_grouping`
+    /// is enabled.
     #[must_use]
     pub fn new(config: CompressionConfig) -> Self {
+        let exponent_aligned = config.byte_grouping;
         Self {
             config,
             block_size: DEFAULT_BLOCK_SIZE,
-            exponent_aligned: false,
+            exponent_aligned,
         }
     }
 
@@ -141,15 +155,18 @@ impl StreamingCompressor {
     #[must_use]
     pub fn with_block_size(config: CompressionConfig, block_size: usize) -> Self {
         assert!(block_size > 0, "Block size must be positive");
+        let exponent_aligned = config.byte_grouping;
         Self {
             config,
             block_size,
-            exponent_aligned: false,
+            exponent_aligned,
         }
     }
 
-    /// Enable ZipNN-style exponent-aligned bit-rotation (`rotate_left(1)`) per block
-    /// for BF16/FP16/FP32 streams.
+    /// Enable or disable ZipNN-style exponent-aligned structured block compression
+    /// (`MSTS` v2 with `MDF1` 8-way rANS + entropy bypass) for BF16/FP16/FP32 streams.
+    ///
+    /// Setting this to `false` emits legacy `MSTS` v1 zstd-framed streams.
     #[must_use]
     pub fn with_exponent_aligned(mut self, enabled: bool) -> Self {
         self.exponent_aligned = enabled;
@@ -203,15 +220,13 @@ impl StreamingCompressor {
                 "Invalid streaming magic bytes".into(),
             ));
         }
-        if data[4] != HEADER_VERSION {
+        let version = data[4];
+        if version != HEADER_VERSION && version != HEADER_VERSION_V2 {
             return Err(MithrilError::Decompression(format!(
                 "Unsupported streaming header version: {}",
-                data[4]
+                version
             )));
         }
-
-        // data[5] is the dtype tag -- we trust the caller's `dtype` for now
-        // but could cross-check in a future version.
 
         let flags = data[6];
         let byte_grouping = (flags & FLAG_BYTE_GROUPING) != 0;
@@ -220,7 +235,11 @@ impl StreamingCompressor {
         let block_size = u32::from_le_bytes([data[7], data[8], data[9], data[10]]) as usize;
         let compressed_payload = &data[HEADER_SIZE..];
 
-        // Decompress the zstd stream to get the concatenated (possibly grouped) blocks.
+        if version == HEADER_VERSION_V2 {
+            return decompress_msts_v2(compressed_payload, dtype, byte_grouping, exponent_aligned);
+        }
+
+        // Legacy MSTS v1: Decompress the zstd stream to get the concatenated (possibly grouped) blocks.
         let grouped_bytes = zstd::decode_all(compressed_payload)
             .map_err(|e| MithrilError::Decompression(e.to_string()))?;
 
@@ -251,6 +270,81 @@ impl StreamingCompressor {
     }
 }
 
+/// Decompress an `MSTS` v2 structured-block payload in parallel across blocks.
+///
+/// Block wire format: repeated `[orig_len: u32 LE][comp_len: u32 LE][payload bytes]`.
+fn decompress_msts_v2(
+    payload: &[u8],
+    dtype: DType,
+    byte_grouping: bool,
+    exponent_aligned: bool,
+) -> Result<Vec<u8>> {
+    if payload.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Pass 1: parse block directory (zero copies) and validate bounds.
+    let mut blocks: Vec<(usize, usize, &[u8])> = Vec::new();
+    let mut pos = 0usize;
+    let mut total_orig = 0usize;
+
+    while pos < payload.len() {
+        if pos + 8 > payload.len() {
+            return Err(MithrilError::Decompression(
+                "Truncated MSTS v2 block header".into(),
+            ));
+        }
+        let orig_len = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
+        let comp_len = u32::from_le_bytes(payload[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        pos += 8;
+        if pos + comp_len > payload.len() {
+            return Err(MithrilError::Decompression(
+                "Truncated MSTS v2 block payload".into(),
+            ));
+        }
+        blocks.push((total_orig, orig_len, &payload[pos..pos + comp_len]));
+        pos += comp_len;
+        total_orig = total_orig
+            .checked_add(orig_len)
+            .ok_or_else(|| MithrilError::Decompression("MSTS v2 total size overflow".into()))?;
+    }
+
+    let decode_one = |orig_len: usize, block_bytes: &[u8]| -> Result<Vec<u8>> {
+        if orig_len == 0 {
+            return Ok(Vec::new());
+        }
+        if is_structured_frame(block_bytes) {
+            decompress_structured_delta(block_bytes, dtype, orig_len, None)
+        } else {
+            let decoded = zstd::decode_all(block_bytes)
+                .map_err(|e| MithrilError::Decompression(e.to_string()))?;
+            if byte_grouping {
+                Ok(ungroup_block(&decoded, dtype, exponent_aligned))
+            } else {
+                Ok(decoded)
+            }
+        }
+    };
+
+    if blocks.len() == 1 {
+        let (_, orig_len, block_bytes) = blocks[0];
+        return decode_one(orig_len, block_bytes);
+    }
+
+    // Pass 2: decompress all independent blocks in parallel across cores.
+    let decoded_blocks: Result<Vec<Vec<u8>>> = blocks
+        .par_iter()
+        .map(|&(_, orig_len, block_bytes)| decode_one(orig_len, block_bytes))
+        .collect();
+    let decoded_blocks = decoded_blocks?;
+
+    let mut output = Vec::with_capacity(total_orig);
+    for blk in decoded_blocks {
+        output.extend_from_slice(&blk);
+    }
+    Ok(output)
+}
+
 impl Default for StreamingCompressor {
     fn default() -> Self {
         Self::new(CompressionConfig::default())
@@ -261,12 +355,30 @@ impl Default for StreamingCompressor {
 // StreamingWriter
 // ---------------------------------------------------------------------------
 
+/// Maximum pending raw bytes buffered across parallel `MSTS` v2 blocks (8 MiB cap)
+/// so streaming memory remains strictly bounded while saturating all CPU cores.
+const MAX_PENDING_V2_BYTES: usize = 8 * 1024 * 1024;
+
+/// Internal backend for [`StreamingWriter`]: either `MSTS` v2 structured blocks
+/// (8-way rANS + entropy bypass) or legacy `MSTS` v1 single-stream zstd.
+enum WriterBackend {
+    StructuredV2 {
+        out: Vec<u8>,
+        pending_blocks: Vec<Vec<u8>>,
+        max_pending_blocks: usize,
+    },
+    ZstdV1 {
+        encoder: zstd::Encoder<'static, Vec<u8>>,
+    },
+}
+
 /// A writer that accepts chunks of tensor data and compresses them
 /// incrementally.
 ///
 /// Created by [`StreamingCompressor::begin`]. Accumulates data in an internal
 /// buffer; whenever the buffer reaches the configured block size, the block is
-/// byte-grouped and fed into a zstd streaming encoder.
+/// compressed independently (using `MDF1` v2 8-way rANS + entropy bypass in
+/// `MSTS` v2 mode, or byte-grouped zstd in `MSTS` v1 mode).
 ///
 /// Call [`finish`](Self::finish) to flush any remaining data and retrieve the
 /// final compressed bytes.
@@ -275,6 +387,8 @@ pub struct StreamingWriter<'a> {
     config: &'a CompressionConfig,
     /// Data type of the tensor being compressed.
     dtype: DType,
+    /// Element size in bytes (2 for bf16/fp16, 4 for fp32, 1 otherwise).
+    element_size: usize,
     /// Target block size before byte grouping.
     block_size: usize,
     /// Effective block size after alignment to dtype element boundaries.
@@ -283,11 +397,9 @@ pub struct StreamingWriter<'a> {
     buffer: Vec<u8>,
     /// Total bytes written (before compression).
     total_written: usize,
-    /// Zstd streaming encoder writing into `compressed_output`.
-    encoder: zstd::Encoder<'static, Vec<u8>>,
-    /// Whether the header has been written to the encoder yet.
-    header_written: bool,
-    /// Whether ZipNN-style exponent-aligned bit rotation is enabled.
+    /// Active framing/compression backend.
+    backend: WriterBackend,
+    /// Whether ZipNN-style exponent-aligned structured block compression is enabled.
     exponent_aligned: bool,
 }
 
@@ -302,33 +414,119 @@ impl<'a> StreamingWriter<'a> {
         let element_size = dtype_element_size(dtype);
         let effective_block_size = align_block_size(block_size, element_size);
 
-        // Pre-allocate: we write a small header + compressed data.
-        let output_buf: Vec<u8> = Vec::with_capacity(1024 * 64);
-        let encoder = zstd::Encoder::new(output_buf, config.zstd_level)
-            .expect("Failed to create zstd encoder");
+        let use_v2 = config.byte_grouping
+            && exponent_aligned
+            && matches!(dtype, DType::BFloat16 | DType::Float16 | DType::Float32);
+
+        let backend = if use_v2 {
+            let max_pending_blocks = (MAX_PENDING_V2_BYTES / effective_block_size.max(1)).clamp(1, 8);
+            WriterBackend::StructuredV2 {
+                out: Vec::with_capacity(1024 * 64),
+                pending_blocks: Vec::with_capacity(max_pending_blocks),
+                max_pending_blocks,
+            }
+        } else {
+            let output_buf: Vec<u8> = Vec::with_capacity(1024 * 64);
+            let encoder = zstd::Encoder::new(output_buf, config.zstd_level)
+                .expect("Failed to create zstd encoder");
+            WriterBackend::ZstdV1 { encoder }
+        };
 
         Self {
             config,
             dtype,
+            element_size,
             block_size,
             effective_block_size,
             buffer: Vec::with_capacity(effective_block_size),
             total_written: 0,
-            encoder,
-            header_written: false,
+            backend,
             exponent_aligned,
         }
+    }
+
+    /// Flush all queued `MSTS` v2 pending blocks in parallel into `out`.
+    fn flush_pending_v2_blocks(&mut self) -> Result<()> {
+        let dtype = self.dtype;
+        let element_size = self.element_size;
+        let zstd_level = self.config.zstd_level;
+        let exponent_aligned = self.exponent_aligned;
+
+        if let WriterBackend::StructuredV2 {
+            ref mut out,
+            ref mut pending_blocks,
+            ..
+        } = self.backend
+        {
+            if pending_blocks.is_empty() {
+                return Ok(());
+            }
+            if pending_blocks.len() == 1 {
+                let blk = &pending_blocks[0];
+                let comp = if blk.len() >= MIN_STRUCTURED_BLOCK_BYTES && blk.len() % element_size == 0 {
+                    compress_structured_delta(
+                        blk,
+                        None,
+                        dtype,
+                        DeltaEncoding::Xor,
+                        zstd_level,
+                        true,
+                    )?
+                } else {
+                    let grouped = group_block(blk, dtype, exponent_aligned);
+                    zstd::bulk::compress(&grouped, zstd_level)
+                        .map_err(|e| MithrilError::Compression(e.to_string()))?
+                };
+                out.extend_from_slice(&(blk.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+                out.extend_from_slice(&comp);
+                pending_blocks.clear();
+                return Ok(());
+            }
+
+            let compressed_blocks: Result<Vec<(usize, Vec<u8>)>> = pending_blocks
+                .par_iter()
+                .map(|blk| {
+                    let comp = if blk.len() >= MIN_STRUCTURED_BLOCK_BYTES
+                        && blk.len() % element_size == 0
+                    {
+                        compress_structured_delta(
+                            blk,
+                            None,
+                            dtype,
+                            DeltaEncoding::Xor,
+                            zstd_level,
+                            true,
+                        )?
+                    } else {
+                        let grouped = group_block(blk, dtype, exponent_aligned);
+                        zstd::bulk::compress(&grouped, zstd_level)
+                            .map_err(|e| MithrilError::Compression(e.to_string()))?
+                    };
+                    Ok((blk.len(), comp))
+                })
+                .collect();
+
+            for (orig_len, comp) in compressed_blocks? {
+                out.extend_from_slice(&(orig_len as u32).to_le_bytes());
+                out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+                out.extend_from_slice(&comp);
+            }
+            pending_blocks.clear();
+        }
+        Ok(())
     }
 
     /// Write a chunk of raw tensor data.
     ///
     /// The chunk can be of any size. Internally, data is accumulated and
-    /// compressed in blocks of the configured block size.
+    /// compressed in blocks of the configured block size. In `MSTS` v2 mode,
+    /// up to 8 MiB of complete blocks are batched and compressed in parallel
+    /// across CPU cores while keeping peak memory strictly bounded.
     ///
     /// # Errors
     ///
-    /// Returns an error if zstd compression fails (extremely unlikely for
-    /// valid data).
+    /// Returns an error if compression fails.
     pub fn write_chunk(&mut self, data: &[u8]) -> Result<()> {
         if data.is_empty() {
             return Ok(());
@@ -337,6 +535,70 @@ impl<'a> StreamingWriter<'a> {
         self.total_written += data.len();
 
         let mut remaining = data;
+
+        // If we have buffered partial data, fill it to a full block first.
+        if !self.buffer.is_empty() {
+            let space = self.effective_block_size - self.buffer.len();
+            let to_copy = remaining.len().min(space);
+            self.buffer.extend_from_slice(&remaining[..to_copy]);
+            remaining = &remaining[to_copy..];
+
+            if self.buffer.len() >= self.effective_block_size {
+                self.flush_block()?;
+            }
+        }
+
+        // Fast path for multi-block chunks in MSTS v2 mode: flush any pending blocks
+        // first to preserve order, then compress all complete blocks in parallel.
+        if matches!(self.backend, WriterBackend::StructuredV2 { .. })
+            && remaining.len() >= 2 * self.effective_block_size
+        {
+            self.flush_pending_v2_blocks()?;
+
+            let full_blocks = remaining.len() / self.effective_block_size;
+            let full_bytes = full_blocks * self.effective_block_size;
+            let blocks_slice = &remaining[..full_bytes];
+            remaining = &remaining[full_bytes..];
+
+            let dtype = self.dtype;
+            let element_size = self.element_size;
+            let zstd_level = self.config.zstd_level;
+            let exponent_aligned = self.exponent_aligned;
+            let eff = self.effective_block_size;
+
+            let compressed_blocks: Result<Vec<(usize, Vec<u8>)>> = blocks_slice
+                .par_chunks_exact(eff)
+                .map(|blk| {
+                    let comp = if blk.len() >= MIN_STRUCTURED_BLOCK_BYTES
+                        && blk.len() % element_size == 0
+                    {
+                        compress_structured_delta(
+                            blk,
+                            None,
+                            dtype,
+                            DeltaEncoding::Xor,
+                            zstd_level,
+                            true,
+                        )?
+                    } else {
+                        let grouped = group_block(blk, dtype, exponent_aligned);
+                        zstd::bulk::compress(&grouped, zstd_level)
+                            .map_err(|e| MithrilError::Compression(e.to_string()))?
+                    };
+                    Ok((blk.len(), comp))
+                })
+                .collect();
+
+            if let WriterBackend::StructuredV2 { ref mut out, .. } = self.backend {
+                for (orig_len, comp) in compressed_blocks? {
+                    out.extend_from_slice(&(orig_len as u32).to_le_bytes());
+                    out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&comp);
+                }
+            }
+        }
+
+        // Standard loop for remaining bytes (or MSTS v1 mode).
         while !remaining.is_empty() {
             let space = self.effective_block_size - self.buffer.len();
             let to_copy = remaining.len().min(space);
@@ -354,23 +616,28 @@ impl<'a> StreamingWriter<'a> {
 
     /// Finish compression and return the complete compressed output.
     ///
-    /// This flushes any remaining buffered data, finalizes the zstd frame,
+    /// This flushes any remaining buffered data, finalizes the stream,
     /// and returns the compressed bytes including the streaming header.
     ///
     /// # Errors
     ///
-    /// Returns an error if zstd finalization fails.
+    /// Returns an error if compression finalization fails.
     pub fn finish(mut self) -> Result<Vec<u8>> {
         // Flush any remaining buffered data.
         if !self.buffer.is_empty() {
             self.flush_block()?;
         }
+        self.flush_pending_v2_blocks()?;
 
-        // Finalize the zstd stream.
-        let compressed_payload = self
-            .encoder
-            .finish()
-            .map_err(|e| MithrilError::Compression(e.to_string()))?;
+        let (version, compressed_payload) = match self.backend {
+            WriterBackend::StructuredV2 { out, .. } => (HEADER_VERSION_V2, out),
+            WriterBackend::ZstdV1 { encoder } => {
+                let payload = encoder
+                    .finish()
+                    .map_err(|e| MithrilError::Compression(e.to_string()))?;
+                (HEADER_VERSION, payload)
+            }
+        };
 
         // Build the final output: header + compressed payload.
         let mut flags = if self.config.byte_grouping {
@@ -384,7 +651,7 @@ impl<'a> StreamingWriter<'a> {
 
         let mut output = Vec::with_capacity(HEADER_SIZE + compressed_payload.len());
         output.extend_from_slice(STREAMING_MAGIC);
-        output.push(HEADER_VERSION);
+        output.push(version);
         output.push(dtype_to_tag(self.dtype));
         output.push(flags);
         output.extend_from_slice(&(self.block_size as u32).to_le_bytes());
@@ -399,25 +666,43 @@ impl<'a> StreamingWriter<'a> {
         self.total_written
     }
 
-    /// Flush the internal buffer as one grouped block into the zstd encoder.
+    /// Flush the internal buffer as one block into the active backend.
     fn flush_block(&mut self) -> Result<()> {
-        let block = std::mem::take(&mut self.buffer);
-        // Re-allocate the buffer for the next block.
-        self.buffer = Vec::with_capacity(self.effective_block_size);
-
-        let grouped = if self.config.byte_grouping {
-            group_block(&block, self.dtype, self.exponent_aligned)
+        let should_flush_batch = if let WriterBackend::StructuredV2 {
+            ref mut pending_blocks,
+            max_pending_blocks,
+            ..
+        } = self.backend
+        {
+            let block = std::mem::replace(
+                &mut self.buffer,
+                Vec::with_capacity(self.effective_block_size),
+            );
+            pending_blocks.push(block);
+            Some(pending_blocks.len() >= max_pending_blocks)
         } else {
-            block
+            None
         };
 
-        // Ensure the header flag is set (the header is actually written in
-        // finish(); here we just track that data has been written).
-        self.header_written = true;
+        if let Some(flush_now) = should_flush_batch {
+            if flush_now {
+                self.flush_pending_v2_blocks()?;
+            }
+            return Ok(());
+        }
 
-        self.encoder
-            .write_all(&grouped)
-            .map_err(|e| MithrilError::Compression(e.to_string()))?;
+        let grouped = if self.config.byte_grouping {
+            group_block(&self.buffer, self.dtype, self.exponent_aligned)
+        } else {
+            self.buffer.clone()
+        };
+        self.buffer.clear();
+
+        if let WriterBackend::ZstdV1 { ref mut encoder } = self.backend {
+            encoder
+                .write_all(&grouped)
+                .map_err(|e| MithrilError::Compression(e.to_string()))?;
+        }
 
         Ok(())
     }
@@ -1000,7 +1285,55 @@ mod tests {
             let compressed = writer.finish().unwrap();
             assert_ne!(compressed[6] & FLAG_EXPONENT_ALIGNED, 0);
             let decoded = StreamingCompressor::decompress(&compressed, dtype).unwrap();
-            assert_eq!(decoded, data, "Exponent-aligned streaming roundtrip failed for {dtype:?}");
+            assert_eq!(
+                decoded, data,
+                "Exponent-aligned streaming roundtrip failed for {dtype:?}"
+            );
+            assert_eq!(compressed[4], HEADER_VERSION_V2);
         }
+    }
+
+    #[test]
+    fn test_msts_v1_backwards_compatibility() {
+        let mut v1_comp =
+            StreamingCompressor::new(CompressionConfig::default()).with_exponent_aligned(false);
+        let data: Vec<u8> = (0..25_000u16)
+            .flat_map(|i| {
+                let bf16 = ((i & 1) << 15) | ((124 + (i % 6)) << 7) | (i & 0x7F);
+                bf16.to_le_bytes()
+            })
+            .collect();
+
+        let mut w = v1_comp.begin(DType::BFloat16);
+        for chunk in data.chunks(4096) {
+            w.write_chunk(chunk).unwrap();
+        }
+        let v1_bytes = w.finish().unwrap();
+        assert_eq!(v1_bytes[4], HEADER_VERSION);
+        let decoded = StreamingCompressor::decompress(&v1_bytes, DType::BFloat16).unwrap();
+        assert_eq!(decoded, data);
+    }
+
+    #[test]
+    fn test_msts_v2_multi_block_parallel_roundtrip() {
+        // 3.1 MB across 3 full 1 MB blocks + 1 partial odd-aligned trailing block
+        let mut comp = StreamingCompressor::with_block_size(CompressionConfig::default(), 512 * 1024);
+        let mut data: Vec<u8> = (0..800_000u32)
+            .flat_map(|i| {
+                let bf16 =
+                    (((i & 1) as u16) << 15) | (((124 + (i % 7)) as u16) << 7) | ((i.wrapping_mul(29) & 0x7F) as u16);
+                bf16.to_le_bytes()
+            })
+            .collect();
+        data.push(0xAB); // odd trailing byte
+
+        let mut w = comp.begin(DType::BFloat16);
+        // Write full payload in one large chunk to exercise parallel multi-block write_chunk
+        w.write_chunk(&data).unwrap();
+        let compressed = w.finish().unwrap();
+        assert_eq!(compressed[4], HEADER_VERSION_V2);
+
+        let decoded = StreamingCompressor::decompress(&compressed, DType::BFloat16).unwrap();
+        assert_eq!(decoded, data);
     }
 }

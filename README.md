@@ -14,8 +14,8 @@ Training large models produces enormous checkpoints every N steps. Mithril explo
 
 - **Checkpoint compression** -- ZipNN-style exponent-aligned bit rotation (`rotate_left(1)`), pure-Rust branchless 8-way independent-stream 11-bit rANS (`arXiv:2201.02514`) with thread-local scratch reuse, and Shannon-entropy mantissa bypass achieving **1.52x @ 3.62 GiB/s** standalone BF16 compression (**13.4x faster** than legacy zstd)
 - **Training-aware delta encoding** -- Branchless exponent-conditioned variable-$k$ Rice-Split + dual-context 8-way rANS over order-preserving IEEE-754 ULP ZigZag deltas + 6-point $\alpha$-grid ULPack momentum trajectory prediction (`arXiv:2610.14184`): **5.00x @ 1.94 GiB/s** on dense 100%-updated AdamW BF16 (**37.0% smaller than XOR**), **2.79x** on dense FP16, **1.80x @ 2.66 GiB/s** on dense FP32, **2.00x @ 2.22 GiB/s** on 2-step momentum FP32, plus **2.38 GiB/s** / 141x on sparse updates
-- **Dataset deduplication** -- Single-pass printable-ASCII + SWAR lowercasing rolling shingling, ARM64 NEON / x86_64 AVX2 SIMD universal MinHash (**387 ns** / 128 perms) / One-Permutation Hashing + Optimal Densification / SuperMinHash, flat contiguous `u32` signature matrices, and fused L1-hot parallel verified compact open-addressed $O(B)$ LSH clustering at **5.28M–6.32M docs/sec**
-- **torch.compile caching** -- Manages TorchInductor and Triton compilation caches with content-addressable storage and LRU eviction
+- **Dataset deduplication** -- Single-pass printable-ASCII + SWAR lowercasing rolling shingling, ARM64 NEON / x86_64 AVX2 SIMD universal MinHash (**387 ns** / 128 perms) / One-Permutation Hashing + Optimal Densification / SuperMinHash, flat contiguous `u32` signature matrices, and fused L1-hot parallel verified compact open-addressed $O(B)$ LSH clustering at **5.28M–6.32M docs/sec**, plus bounded-memory streaming JSONL deduplication with zero-DOM extraction and band-parallel Bloom LSH (`arXiv:1903.12525`) at **2.75M docs/sec** (**17.3x** faster)
+- **torch.compile caching** -- Manages TorchInductor and Triton compilation caches with parallel-Rayon BLAKE3 content-addressable storage (**19.4–20.2 GiB/s** 1 MB reads, **5.6–6.6 GiB/s** 1 MB puts/hashing, **12.5 µs** end-to-end keygen+CAS lookup), zero-alloc stack-hashed cache keys (**205 ns**), and a slab-allocated intrusive doubly-linked LRU cache with $O(1)$ stats (**24.8 ns**, **21.4x** faster)
 - **Lossless guarantees** -- Every roundtrip is verified byte-for-byte identical
 - **Python bindings** -- Full API exposed via PyO3 with `maturin develop`
 
@@ -35,6 +35,8 @@ All measurements on Apple Silicon, zstd level 3.
 | Dense AdamW FP32 delta (`ExpRice` + 8-way rANS) | 1.58x @ 449 MiB/s | **1.80x @ 2.66 GiB/s** | **6.1x faster, 12.1% smaller** |
 | 2-step AdamW Momentum FP32 (6-pt `ULPack` + `ExpRice` + rANS) | 1.53x (XOR) / 1.71x (1-step) | **2.00x @ 2.22 GiB/s** | **23.9% smaller than XOR** |
 | Sparse 0.5% BF16 delta (33M params / 66 MB) | 904 MiB/s | **2.38 GiB/s** | **2.69x faster** |
+| Streaming BF16 (`MSTS` v2 8-way rANS + bypass, 16 MB in 256 KB chunks) | 1.38x @ 218 MiB/s (`577 MiB/s` dec) | **1.45x @ 1.15 GiB/s** (**3.43 GiB/s** dec) | **5.39x comp / 6.09x dec, 5.2% smaller** |
+| Multi-tensor `.safetensors` → `.mst` / `read_all` (32 tensors, 16 MB BF16) | 141 MiB/s (`1.18 GiB/s` read) | **458 MiB/s** (**3.28 GiB/s** read) | **3.25x write / 2.77x read** |
 
 ### Hero Demo -- 256 MB bf16 Synthetic Model (10 Training Steps)
 
@@ -65,6 +67,21 @@ Delta steps achieve **99.3% storage savings**. All roundtrips byte-for-byte iden
 | `dedup_pipeline/1000` (30% duplicates) | 594K docs/sec | **4.05M docs/sec** | **6.82x** |
 | `dedup_pipeline/10000` (30% duplicates) | 411K docs/sec | **5.28M docs/sec** | **12.9x** |
 | `throughput/10k_docs` (flat `u32` + parallel open-addr LSH) | 337K docs/sec | **6.32M docs/sec** | **18.8x** |
+| `streaming/jsonl_10k_docs` (zero-DOM JSONL + band-parallel Bloom LSH) | 159K docs/sec | **2.75M docs/sec** | **17.3x** |
+
+### Compilation Cache (`cache_bench`)
+
+| Benchmark | Baseline | Optimized | Speedup |
+|---|---|---|---|
+| `cache_key/to_storage_key` (stack-buffered BLAKE3) | 640 ns | **205 ns** | **3.12x** |
+| `cache_key/serialization_roundtrip` | 418 ns | **91.4 ns** | **4.57x** |
+| `lru_cache/put_1000_entries` (slab intrusive DLL + fast hash) | 429 µs | **140 µs** | **3.07x** |
+| `lru_mixed_workload/hot_set_reuse_1000ops` | 538 µs | **81.1 µs** | **6.63x** |
+| `cache_manager/stats` ($O(1)$ incremental `total_hits`) | 530 ns | **24.8 ns** | **21.4x** |
+| `content_store_1mb/compute_address_1mb` (parallel Rayon BLAKE3) | 1.25 GiB/s | **6.60 GiB/s** | **5.27x** |
+| `content_store_1mb/put_1mb` / `get_1mb` | 672 MiB/s / 3.29 GiB/s | **5.58 GiB/s / 19.37 GiB/s** | **8.50x / 5.88x** |
+| `content_store/delete_256b` (race-free atomic rename) | 4.90 ms | **206 µs** | **23.8x** |
+| `lookup_latency/keygen_then_cas_lookup` | 70.1 µs | **12.5 µs** | **5.60x** |
 
 ## Quick Start
 

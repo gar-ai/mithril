@@ -45,6 +45,7 @@
 
 use mithril_core::types::DType;
 use mithril_core::{MithrilError, Result};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
@@ -52,6 +53,9 @@ use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::pipeline::{CheckpointCompressor, CompressionConfig};
+
+/// Buffer capacity (256 KiB) for MST / Safetensors sequential file I/O.
+const MST_IO_BUF_CAPACITY: usize = 256 * 1024;
 
 /// Magic bytes for MST format: "MST\0"
 const MST_MAGIC: [u8; 4] = [b'M', b'S', b'T', 0];
@@ -107,7 +111,8 @@ pub struct CompressedSafetensors;
 impl CompressedSafetensors {
     /// Compress a standard safetensors file to MST format.
     ///
-    /// This reads a `.safetensors` file and writes a compressed `.mst` file.
+    /// Reads the contiguous tensor data section sequentially in a single pass
+    /// and compresses all tensors in parallel across CPU cores via Rayon.
     pub fn compress_file<P: AsRef<Path>>(
         input: P,
         output: P,
@@ -115,18 +120,63 @@ impl CompressedSafetensors {
     ) -> Result<CompressionStats> {
         use crate::formats::SafetensorsReader;
 
-        let mut reader = SafetensorsReader::open(input.as_ref())?;
+        let reader = SafetensorsReader::open(input.as_ref())?;
         let header = reader.header().clone();
+        drop(reader);
+
+        // Read the contiguous data section sequentially (zero random seeks)
+        let data_start = 8 + header.header_size as u64;
+        let mut raw_file = File::open(input.as_ref())?;
+        raw_file.seek(SeekFrom::Start(data_start))?;
+        let mut raw_data = vec![0u8; header.data_size];
+        raw_file.read_exact(&mut raw_data)?;
+
+        // Sort tensors by file offset for deterministic layout
+        let mut metas: Vec<_> = header.tensors.values().collect();
+        metas.sort_by_key(|m| m.offset);
+
+        let writer_cfg = config.clone();
+        let exponent_aligned = config.byte_grouping;
+
+        // Compress all tensors in parallel directly from zero-copy slices
+        let compressed_tensors: Vec<TensorWriteInfo> = metas
+            .par_iter()
+            .map(|meta| {
+                let end = meta.offset.saturating_add(meta.size).min(raw_data.len());
+                let slice = if meta.offset <= end {
+                    &raw_data[meta.offset..end]
+                } else {
+                    &[]
+                };
+                let compressor = CheckpointCompressor::new(writer_cfg.clone());
+                let dtype_str = Self::dtype_to_string(meta.dtype);
+                let use_structured = exponent_aligned
+                    && writer_cfg.byte_grouping
+                    && slice.len() >= 4096
+                    && matches!(meta.dtype, DType::BFloat16 | DType::Float16 | DType::Float32);
+
+                let compressed_data = if use_structured {
+                    compressor
+                        .compress_exponent_aligned(slice, meta.dtype, true)
+                        .unwrap_or_else(|_| slice.to_vec())
+                } else {
+                    compressor
+                        .compress(slice, meta.dtype)
+                        .unwrap_or_else(|_| slice.to_vec())
+                };
+
+                TensorWriteInfo {
+                    name: meta.name.clone(),
+                    dtype: dtype_str,
+                    shape: meta.shape.clone(),
+                    uncompressed_size: slice.len(),
+                    compressed_data,
+                }
+            })
+            .collect();
 
         let mut writer = MstWriter::with_config(config);
-
-        for name in header.tensors.keys() {
-            let meta = header.tensors.get(name).unwrap();
-            let data = reader.read_tensor(name)?;
-            let dtype = Self::dtype_to_string(meta.dtype);
-            writer.add_tensor_bytes(name, data, &dtype, meta.shape.clone());
-        }
-
+        writer.tensors = compressed_tensors;
         writer.write_file(output)?;
 
         Ok(CompressionStats {
@@ -138,7 +188,8 @@ impl CompressedSafetensors {
 
     /// Decompress an MST file to standard safetensors format.
     ///
-    /// This reads a `.mst` file and writes a standard `.safetensors` file.
+    /// Reads compressed payloads sequentially and decompresses all tensors in
+    /// parallel via Rayon before writing the standard `.safetensors` file.
     pub fn decompress_file<P: AsRef<Path>>(input: P, output: P) -> Result<DecompressionStats> {
         use crate::formats::SafetensorsWriter;
 
@@ -152,9 +203,16 @@ impl CompressedSafetensors {
             writer.add_metadata(key, value);
         }
 
-        // Decompress and add each tensor
-        for (name, info) in &header.tensors {
-            let data = reader.read_tensor(name)?;
+        // Read and decompress all tensors in parallel
+        let mut all_tensors = reader.read_all()?;
+
+        let mut ordered: Vec<_> = header.tensors.iter().collect();
+        ordered.sort_by_key(|(_, info)| info.compressed_offset);
+
+        for (name, info) in ordered {
+            let data = all_tensors
+                .remove(name)
+                .ok_or_else(|| MithrilError::NotFound(name.clone()))?;
             let dtype = Self::parse_dtype(&info.dtype)?;
             writer.add_tensor(name, data, dtype, info.shape.clone());
         }
@@ -384,7 +442,7 @@ impl MstWriter {
 
     /// Write to the given writer.
     pub fn write<W: Write>(&self, writer: W) -> Result<()> {
-        let mut writer = BufWriter::new(writer);
+        let mut writer = BufWriter::with_capacity(MST_IO_BUF_CAPACITY, writer);
 
         // Build header with offsets
         let mut tensor_infos = HashMap::new();
@@ -469,7 +527,7 @@ impl MstReader {
     /// Open an MST file for reading.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let file = File::open(path.as_ref())?;
-        let mut reader = BufReader::new(file);
+        let mut reader = BufReader::with_capacity(MST_IO_BUF_CAPACITY, file);
 
         // Read and verify magic
         let mut magic = [0u8; 4];
@@ -566,16 +624,55 @@ impl MstReader {
             .decompress(&compressed, dtype, info.uncompressed_size)
     }
 
-    /// Read all tensors into a map.
+    /// Read all tensors into a map using sequential I/O and parallel Rayon decompression.
     pub fn read_all(&mut self) -> Result<HashMap<String, Vec<u8>>> {
-        let names: Vec<String> = self.header.tensors.keys().cloned().collect();
-        let mut result = HashMap::new();
-
-        for name in names {
-            let data = self.read_tensor(&name)?;
-            result.insert(name, data);
+        if self.header.tensors.is_empty() {
+            return Ok(HashMap::new());
         }
 
+        // Compute contiguous span of compressed data and read it in a single sequential pass
+        let mut entries: Vec<(String, MstTensorInfo)> = self
+            .header
+            .tensors
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        entries.sort_by_key(|(_, info)| info.compressed_offset);
+
+        let total_span = entries
+            .iter()
+            .map(|(_, info)| info.compressed_offset + info.compressed_size)
+            .max()
+            .unwrap_or(0);
+
+        self.file.seek(SeekFrom::Start(self.data_offset))?;
+        let mut all_compressed = vec![0u8; total_span];
+        self.file.read_exact(&mut all_compressed)?;
+
+        let config = CompressionConfig {
+            zstd_level: self.header.compression.level,
+            byte_grouping: self.header.compression.byte_grouping,
+        };
+
+        // Decompress all tensors in parallel directly from zero-copy slices
+        let decoded: Result<Vec<(String, Vec<u8>)>> = entries
+            .into_par_iter()
+            .map(|(name, info)| {
+                let start = info.compressed_offset;
+                let end = start + info.compressed_size;
+                let slice = &all_compressed[start..end];
+                let dtype = CompressedSafetensors::parse_dtype(&info.dtype)?;
+                let compressor = CheckpointCompressor::new(config.clone());
+                let data = compressor.decompress(slice, dtype, info.uncompressed_size)?;
+                Ok((name, data))
+            })
+            .collect();
+
+        let decoded = decoded?;
+        let mut result = HashMap::with_capacity(decoded.len());
+        for (name, data) in decoded {
+            result.insert(name, data);
+        }
         Ok(result)
     }
 }
