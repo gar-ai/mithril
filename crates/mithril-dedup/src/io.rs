@@ -8,12 +8,351 @@ use arrow::record_batch::RecordBatch;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::fmt;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
 use thiserror::Error;
+
+/// Default buffer size (256 KiB) for streaming JSONL file readers and writers.
+const IO_BUF_CAPACITY: usize = 256 * 1024;
+
+/// Zero-DOM serde helper to extract a single borrowed/owned string field from a JSON object,
+/// skipping all other fields via `IgnoredAny` while preserving full RFC-8259 validation.
+struct TextFieldSeed<'a> {
+    target_field: &'a str,
+}
+
+/// Helper that accepts any JSON value and returns `Some(Cow<'de, str>)` only if it is a string,
+/// otherwise skips the value without error (matching `json.get(field).and_then(|v| v.as_str())`).
+struct OptionalStringSeed;
+
+impl<'de> DeserializeSeed<'de> for OptionalStringSeed {
+    type Value = Option<Cow<'de, str>>;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct OptStrVisitor;
+
+        impl<'de> Visitor<'de> for OptStrVisitor {
+            type Value = Option<Cow<'de, str>>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_borrowed_str<E>(self, v: &'de str) -> std::result::Result<Self::Value, E> {
+                Ok(Some(Cow::Borrowed(v)))
+            }
+
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(Some(Cow::Owned(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(Some(Cow::Owned(v)))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: de::SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+        }
+
+        deserializer.deserialize_any(OptStrVisitor)
+    }
+}
+
+/// Helper that accepts any JSON value and returns `Some(u64)` if it is a non-negative integer.
+struct OptionalU64Seed;
+
+impl<'de> DeserializeSeed<'de> for OptionalU64Seed {
+    type Value = Option<u64>;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct OptU64Visitor;
+
+        impl<'de> Visitor<'de> for OptU64Visitor {
+            type Value = Option<u64>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                Ok(Some(v))
+            }
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                Ok(u64::try_from(v).ok())
+            }
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: de::SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+        }
+
+        deserializer.deserialize_any(OptU64Visitor)
+    }
+}
+
+impl<'de, 'a> DeserializeSeed<'de> for TextFieldSeed<'a> {
+    type Value = Option<Cow<'de, str>>;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ObjVisitor<'a> {
+            target_field: &'a str,
+        }
+
+        impl<'de, 'a> Visitor<'de> for ObjVisitor<'a> {
+            type Value = Option<Cow<'de, str>>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut found: Option<Cow<'de, str>> = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if key.as_ref() == self.target_field {
+                        found = map.next_value_seed(OptionalStringSeed)?;
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(found)
+            }
+
+            // Match serde_json::Value behavior for valid non-object JSON values (yields MissingField)
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: de::SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+        }
+
+        deserializer.deserialize_any(ObjVisitor {
+            target_field: self.target_field,
+        })
+    }
+}
+
+struct DocFieldsSeed<'a> {
+    target_field: &'a str,
+}
+
+impl<'de, 'a> DeserializeSeed<'de> for DocFieldsSeed<'a> {
+    type Value = (Option<u64>, Option<Cow<'de, str>>);
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct DocVisitor<'a> {
+            target_field: &'a str,
+        }
+
+        impl<'de, 'a> Visitor<'de> for DocVisitor<'a> {
+            type Value = (Option<u64>, Option<Cow<'de, str>>);
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut id: Option<u64> = None;
+                let mut text: Option<Cow<'de, str>> = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    let k = key.as_ref();
+                    if k == self.target_field {
+                        text = map.next_value_seed(OptionalStringSeed)?;
+                    } else if k == "id" {
+                        id = map.next_value_seed(OptionalU64Seed)?;
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok((id, text))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                Ok((None, None))
+            }
+            fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok((None, None))
+            }
+            fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok((None, None))
+            }
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok((None, None))
+            }
+            fn visit_str<E>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                Ok((None, None))
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok((None, None))
+            }
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: de::SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok((None, None))
+            }
+        }
+
+        deserializer.deserialize_any(DocVisitor {
+            target_field: self.target_field,
+        })
+    }
+}
+
+/// Extract only `text_field` from a JSONL line without allocating a `serde_json::Value` DOM.
+///
+/// Returns `Cow::Borrowed` when the JSON string contains no escape sequences (zero allocation).
+pub(crate) fn extract_jsonl_text<'a>(
+    line: &'a str,
+    text_field: &str,
+    line_num: usize,
+) -> Result<Cow<'a, str>> {
+    let mut de = serde_json::Deserializer::from_str(line);
+    let text_opt = TextFieldSeed {
+        target_field: text_field,
+    }
+    .deserialize(&mut de)
+    .map_err(|e| IoError::Parse {
+        line: line_num,
+        message: e.to_string(),
+    })?;
+    de.end().map_err(|e| IoError::Parse {
+        line: line_num,
+        message: e.to_string(),
+    })?;
+
+    text_opt.ok_or_else(|| IoError::MissingField {
+        field: text_field.to_string(),
+        line: line_num,
+    })
+}
+
+/// Extract optional `id` and required `text_field` from a JSONL line without building a DOM.
+pub(crate) fn extract_jsonl_fields<'a>(
+    line: &'a str,
+    text_field: &str,
+    line_num: usize,
+    default_id: u64,
+) -> Result<(u64, Cow<'a, str>)> {
+    let mut de = serde_json::Deserializer::from_str(line);
+    let (id_opt, text_opt) = DocFieldsSeed {
+        target_field: text_field,
+    }
+    .deserialize(&mut de)
+    .map_err(|e| IoError::Parse {
+        line: line_num,
+        message: e.to_string(),
+    })?;
+    de.end().map_err(|e| IoError::Parse {
+        line: line_num,
+        message: e.to_string(),
+    })?;
+
+    let text = text_opt.ok_or_else(|| IoError::MissingField {
+        field: text_field.to_string(),
+        line: line_num,
+    })?;
+    Ok((id_opt.unwrap_or(default_id), text))
+}
 
 /// Document representation for deduplication.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,38 +473,27 @@ pub type Result<T> = std::result::Result<T, IoError>;
 /// Vector of documents
 pub fn read_jsonl<P: AsRef<Path>>(path: P, text_field: &str) -> Result<Vec<Document>> {
     let file = File::open(path)?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, file);
     let mut documents = Vec::new();
+    let mut line = String::new();
+    let mut line_num = 0usize;
 
-    for (line_num, line) in reader.lines().enumerate() {
-        let line = line?;
+    loop {
+        line.clear();
+        let bytes_read = reader.read_line(&mut line)?;
+        if bytes_read == 0 {
+            break;
+        }
+        line_num += 1;
         if line.trim().is_empty() {
             continue;
         }
 
-        let json: serde_json::Value = serde_json::from_str(&line).map_err(|e| IoError::Parse {
-            line: line_num + 1,
-            message: e.to_string(),
-        })?;
-
-        let text = json
-            .get(text_field)
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| IoError::MissingField {
-                field: text_field.to_string(),
-                line: line_num + 1,
-            })?;
-
-        // Try to get ID from JSON, otherwise use line number
-        let id = json
-            .get("id")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(line_num as u64);
-
+        let (id, text) = extract_jsonl_fields(&line, text_field, line_num, (line_num - 1) as u64)?;
         documents.push(Document::with_line_number(
             id,
-            text.to_string(),
-            line_num + 1,
+            text.into_owned(),
+            line_num,
         ));
     }
 
@@ -188,7 +516,7 @@ pub fn read_jsonl_with_original<P: AsRef<Path>>(
     text_field: &str,
 ) -> Result<Vec<(Document, String)>> {
     let file = File::open(path)?;
-    let reader = BufReader::new(file);
+    let reader = BufReader::with_capacity(IO_BUF_CAPACITY, file);
     let mut documents = Vec::new();
 
     for (line_num, line) in reader.lines().enumerate() {
@@ -197,25 +525,8 @@ pub fn read_jsonl_with_original<P: AsRef<Path>>(
             continue;
         }
 
-        let json: serde_json::Value = serde_json::from_str(&line).map_err(|e| IoError::Parse {
-            line: line_num + 1,
-            message: e.to_string(),
-        })?;
-
-        let text = json
-            .get(text_field)
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| IoError::MissingField {
-                field: text_field.to_string(),
-                line: line_num + 1,
-            })?;
-
-        let id = json
-            .get("id")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(line_num as u64);
-
-        let doc = Document::with_line_number(id, text.to_string(), line_num + 1);
+        let (id, text) = extract_jsonl_fields(&line, text_field, line_num + 1, line_num as u64)?;
+        let doc = Document::with_line_number(id, text.into_owned(), line_num + 1);
         documents.push((doc, line));
     }
 
@@ -230,15 +541,24 @@ pub fn read_jsonl_with_original<P: AsRef<Path>>(
 /// * `path` - Path to the output file
 /// * `docs` - Documents to write
 pub fn write_jsonl<P: AsRef<Path>>(path: P, docs: &[Document]) -> Result<()> {
+    #[derive(Serialize)]
+    struct JsonlDoc<'a> {
+        id: u64,
+        text: &'a str,
+    }
+
     let file = File::create(path)?;
-    let mut writer = BufWriter::new(file);
+    let mut writer = BufWriter::with_capacity(IO_BUF_CAPACITY, file);
 
     for doc in docs {
-        let json = serde_json::json!({
-            "id": doc.id,
-            "text": doc.text
-        });
-        writeln!(writer, "{}", serde_json::to_string(&json).unwrap())?;
+        serde_json::to_writer(
+            &mut writer,
+            &JsonlDoc {
+                id: doc.id,
+                text: &doc.text,
+            },
+        )?;
+        writer.write_all(b"\n")?;
     }
 
     writer.flush()?;
@@ -252,10 +572,11 @@ pub fn write_jsonl<P: AsRef<Path>>(path: P, docs: &[Document]) -> Result<()> {
 /// * `lines` - Original JSON lines to write
 pub fn write_jsonl_lines<P: AsRef<Path>>(path: P, lines: &[String]) -> Result<()> {
     let file = File::create(path)?;
-    let mut writer = BufWriter::new(file);
+    let mut writer = BufWriter::with_capacity(IO_BUF_CAPACITY, file);
 
     for line in lines {
-        writeln!(writer, "{line}")?;
+        writer.write_all(line.as_bytes())?;
+        writer.write_all(b"\n")?;
     }
 
     writer.flush()?;
@@ -274,7 +595,7 @@ impl JsonlReader {
     pub fn new<P: AsRef<Path>>(path: P, text_field: &str) -> Result<Self> {
         let file = File::open(path)?;
         Ok(Self {
-            reader: BufReader::new(file),
+            reader: BufReader::with_capacity(IO_BUF_CAPACITY, file),
             text_field: text_field.to_string(),
             line_num: 0,
         })
@@ -297,33 +618,20 @@ impl Iterator for JsonlReader {
                         continue;
                     }
 
-                    let json: serde_json::Value = match serde_json::from_str(&line) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            return Some(Err(IoError::Parse {
-                                line: self.line_num,
-                                message: e.to_string(),
-                            }))
-                        }
+                    let (id, text) = match extract_jsonl_fields(
+                        &line,
+                        &self.text_field,
+                        self.line_num,
+                        (self.line_num - 1) as u64,
+                    ) {
+                        Ok(res) => res,
+                        Err(e) => return Some(Err(e)),
                     };
 
-                    let text = match json.get(&self.text_field).and_then(|v| v.as_str()) {
-                        Some(t) => t.to_string(),
-                        None => {
-                            return Some(Err(IoError::MissingField {
-                                field: self.text_field.clone(),
-                                line: self.line_num,
-                            }))
-                        }
-                    };
-
-                    let id = json
-                        .get("id")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or((self.line_num - 1) as u64);
-
-                    let doc = Document::with_line_number(id, text, self.line_num);
-                    return Some(Ok((doc, line.trim_end().to_string())));
+                    let doc = Document::with_line_number(id, text.into_owned(), self.line_num);
+                    let trimmed_len = line.trim_end().len();
+                    line.truncate(trimmed_len);
+                    return Some(Ok((doc, line)));
                 }
                 Err(e) => return Some(Err(IoError::Io(e))),
             }
@@ -797,43 +1105,34 @@ pub fn write_parquet_full<P: AsRef<Path>>(
                     Arc::new(Float64Array::from(values))
                 }
                 DataType::Utf8 => {
-                    let values: Vec<Option<String>> = chunk
+                    let values: Vec<Option<&str>> = chunk
                         .iter()
                         .map(|doc| match doc.columns.get(col_name) {
-                            Some(ColumnValue::String(v)) => Some(v.clone()),
+                            Some(ColumnValue::String(v)) => Some(v.as_str()),
                             _ => None,
                         })
                         .collect();
-                    Arc::new(StringArray::from(
-                        values.iter().map(|v| v.as_deref()).collect::<Vec<_>>(),
-                    ))
+                    Arc::new(StringArray::from(values))
                 }
                 DataType::LargeUtf8 => {
-                    let values: Vec<Option<String>> = chunk
+                    let values: Vec<Option<&str>> = chunk
                         .iter()
                         .map(|doc| match doc.columns.get(col_name) {
-                            Some(ColumnValue::String(v)) => Some(v.clone()),
+                            Some(ColumnValue::String(v)) => Some(v.as_str()),
                             _ => None,
                         })
                         .collect();
-                    Arc::new(arrow::array::LargeStringArray::from(
-                        values.iter().map(|v| v.as_deref()).collect::<Vec<_>>(),
-                    ))
+                    Arc::new(arrow::array::LargeStringArray::from(values))
                 }
                 DataType::Binary => {
-                    let values: Vec<Option<Vec<u8>>> = chunk
+                    let values: Vec<Option<&[u8]>> = chunk
                         .iter()
                         .map(|doc| match doc.columns.get(col_name) {
-                            Some(ColumnValue::Binary(v)) => Some(v.clone()),
+                            Some(ColumnValue::Binary(v)) => Some(v.as_slice()),
                             _ => None,
                         })
                         .collect();
-                    Arc::new(BinaryArray::from(
-                        values
-                            .iter()
-                            .map(|v| v.as_deref())
-                            .collect::<Vec<Option<&[u8]>>>(),
-                    ))
+                    Arc::new(BinaryArray::from(values))
                 }
                 _ => {
                     // For unsupported types, write as null

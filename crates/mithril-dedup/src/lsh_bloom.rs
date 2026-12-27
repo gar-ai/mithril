@@ -8,8 +8,10 @@
 
 use crate::minhash::MinHashSignature;
 use bloomfilter::Bloom;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Document ID type.
 pub type DocId = u64;
@@ -248,14 +250,98 @@ impl LshBloomIndex {
         false
     }
 
-    /// Check and insert a signature atomically.
+    /// Check and insert a signature atomically in a single pass.
     ///
     /// Returns true if the signature was already present (potential duplicate).
-    /// The signature is inserted regardless.
+    /// The signature is inserted into all bands regardless, using `Bloom::check_and_set`
+    /// to halve band hashing and SipHash filter probes relative to separate query + insert.
     pub fn check_and_insert(&mut self, signature: &MinHashSignature) -> bool {
-        let is_present = self.query(signature);
-        self.insert(signature);
+        self.check_and_insert_values(&signature.values)
+    }
+
+    /// Check and insert a raw `&[u64]` signature slice in a single pass without allocation.
+    pub fn check_and_insert_values(&mut self, values: &[u64]) -> bool {
+        assert!(
+            values.len() >= self.num_bands * self.rows_per_band,
+            "Signature too short for LSH configuration"
+        );
+
+        let mut is_present = false;
+        for (band, filter) in self.filters.iter_mut().enumerate() {
+            let start = band * self.rows_per_band;
+            let end = start + self.rows_per_band;
+            let band_hash = crate::lsh::hash_band_values(&values[start..end]);
+            if filter.check_and_set(&band_hash) {
+                is_present = true;
+            }
+        }
+
+        self.items_count += 1;
         is_present
+    }
+
+    /// Compute all `num_bands` band hashes for a signature slice into `out` (length == `num_bands`).
+    #[inline]
+    pub fn hash_bands_into(&self, values: &[u64], out: &mut [u64]) {
+        debug_assert!(values.len() >= self.num_bands * self.rows_per_band);
+        debug_assert_eq!(out.len(), self.num_bands);
+        let r = self.rows_per_band;
+        for (band, slot) in out.iter_mut().enumerate() {
+            let start = band * r;
+            *slot = crate::lsh::hash_band_values(&values[start..start + r]);
+        }
+    }
+
+    /// Check and insert a batch of `num_docs` signatures in parallel across bands.
+    ///
+    /// `row_major_band_hashes` has layout `[doc_idx * num_bands + band]`.
+    /// Because each band's Bloom filter is completely independent and every document is
+    /// unconditionally inserted into all bands, updating each band sequentially across
+    /// `0..num_docs` in parallel across bands produces bit-for-bit identical Bloom filter
+    /// states and duplicate flags as calling [`check_and_insert`](Self::check_and_insert)
+    /// one document at a time.
+    pub fn check_and_insert_batch(&mut self, row_major_band_hashes: &[u64], num_docs: usize) -> Vec<bool> {
+        let num_bands = self.num_bands;
+        debug_assert_eq!(row_major_band_hashes.len(), num_docs * num_bands);
+
+        if num_docs == 0 {
+            return Vec::new();
+        }
+
+        if num_docs < 64 || num_bands <= 1 {
+            let mut dups = Vec::with_capacity(num_docs);
+            for doc in 0..num_docs {
+                let row = &row_major_band_hashes[doc * num_bands..(doc + 1) * num_bands];
+                let mut is_dup = false;
+                for (filter, &bh) in self.filters.iter_mut().zip(row.iter()) {
+                    if filter.check_and_set(&bh) {
+                        is_dup = true;
+                    }
+                }
+                dups.push(is_dup);
+            }
+            self.items_count += num_docs;
+            return dups;
+        }
+
+        let dup_flags: Vec<AtomicBool> = (0..num_docs).map(|_| AtomicBool::new(false)).collect();
+
+        self.filters
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(band, filter)| {
+                let mut idx = band;
+                for flag in &dup_flags {
+                    let bh = row_major_band_hashes[idx];
+                    if filter.check_and_set(&bh) {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                    idx += num_bands;
+                }
+            });
+
+        self.items_count += num_docs;
+        dup_flags.into_iter().map(AtomicBool::into_inner).collect()
     }
 
     /// Estimate memory usage in bytes.
@@ -312,42 +398,37 @@ impl LshBloomIndex {
 
         let items_before = self.items_count;
 
-        // Merge Bloom filters using bitwise OR
-        for (i, (self_filter, other_filter)) in self
-            .filters
-            .iter_mut()
-            .zip(other.filters.iter())
-            .enumerate()
+        // Validate bitmap sizes before mutating
+        for (i, (self_filter, other_filter)) in
+            self.filters.iter().zip(other.filters.iter()).enumerate()
         {
-            // Get bitmaps and OR them together
-            let self_bitmap = self_filter.bitmap();
-            let other_bitmap = other_filter.bitmap();
-
-            if self_bitmap.len() != other_bitmap.len() {
+            if self_filter.number_of_bits() != other_filter.number_of_bits() {
                 return Err(MergeError::IncompatibleParams(format!(
                     "Bloom filter {} size mismatch: {} vs {}",
                     i,
-                    self_bitmap.len(),
-                    other_bitmap.len()
+                    (self_filter.number_of_bits() as usize).div_ceil(8),
+                    (other_filter.number_of_bits() as usize).div_ceil(8)
                 )));
             }
-
-            // Create merged bitmap
-            let merged: Vec<u8> = self_bitmap
-                .iter()
-                .zip(other_bitmap.iter())
-                .map(|(a, b)| a | b)
-                .collect();
-
-            // Reconstruct the filter with merged bitmap
-            // Note: we lose exact count accuracy, but this is acceptable for Bloom filters
-            *self_filter = Bloom::from_existing(
-                &merged,
-                self_filter.number_of_bits(),
-                self_filter.number_of_hash_functions(),
-                self_filter.sip_keys(),
-            );
         }
+
+        // Merge Bloom filters in parallel across bands using word-wise bitwise OR
+        self.filters
+            .par_iter_mut()
+            .zip(other.filters.par_iter())
+            .for_each(|(self_filter, other_filter)| {
+                let mut merged = self_filter.bitmap();
+                let other_bitmap = other_filter.bitmap();
+                for (a, b) in merged.iter_mut().zip(other_bitmap.iter()) {
+                    *a |= *b;
+                }
+                *self_filter = Bloom::from_existing(
+                    &merged,
+                    self_filter.number_of_bits(),
+                    self_filter.number_of_hash_functions(),
+                    self_filter.sip_keys(),
+                );
+            });
 
         // Update item count (approximate, since we can't know exact overlap)
         self.items_count += other.items_count;
@@ -522,6 +603,7 @@ pub struct StreamingDeduplicator {
     index: LshBloomIndex,
     hasher: crate::minhash::MinHasher,
     seen: HashSet<DocId>,
+    sig_buf: Vec<u64>,
 }
 
 impl StreamingDeduplicator {
@@ -541,6 +623,7 @@ impl StreamingDeduplicator {
             index,
             hasher,
             seen: HashSet::new(),
+            sig_buf: vec![0u64; num_permutations],
         }
     }
 
@@ -549,8 +632,8 @@ impl StreamingDeduplicator {
     /// Returns `true` if the document is a potential duplicate of a
     /// previously seen document.
     pub fn is_duplicate(&mut self, doc_id: DocId, text: &str) -> bool {
-        let signature = self.hasher.signature_from_text(text);
-        let is_dup = self.index.check_and_insert(&signature);
+        self.hasher.signature_u64_into(text, &mut self.sig_buf);
+        let is_dup = self.index.check_and_insert_values(&self.sig_buf);
 
         if !is_dup {
             self.seen.insert(doc_id);

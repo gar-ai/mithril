@@ -861,6 +861,60 @@ impl MinHasher {
         });
     }
 
+    /// Generate a 64-bit MinHash signature directly into `out` with zero heap allocation
+    /// (bit-for-bit identical to [`signature_from_text`](Self::signature_from_text)).
+    pub fn signature_u64_into(&self, text: &str, out: &mut [u64]) {
+        debug_assert_eq!(out.len(), self.num_permutations);
+        match self.strategy {
+            MinHashStrategy::SimdLinear => {
+                let mut has_any = false;
+                if self.num_permutations <= 256 {
+                    let mut buf = [u32::MAX; 256];
+                    let slice = &mut buf[..self.num_permutations];
+                    self.for_each_shingle(text, |token| {
+                        has_any = true;
+                        self.update_linear(slice, token);
+                    });
+                    if !has_any {
+                        out.fill(u64::MAX);
+                    } else {
+                        for (dst, &src) in out.iter_mut().zip(slice.iter()) {
+                            *dst = u64::from(src);
+                        }
+                    }
+                } else {
+                    let mut min_hashes = vec![u32::MAX; self.num_permutations];
+                    self.for_each_shingle(text, |token| {
+                        has_any = true;
+                        self.update_linear(&mut min_hashes, token);
+                    });
+                    if !has_any {
+                        out.fill(u64::MAX);
+                    } else {
+                        for (dst, &src) in out.iter_mut().zip(min_hashes.iter()) {
+                            *dst = u64::from(src);
+                        }
+                    }
+                }
+            }
+            MinHashStrategy::OnePermutationDensified => {
+                let mut has_any = false;
+                out.fill(u64::MAX);
+                self.for_each_shingle(text, |token| {
+                    has_any = true;
+                    self.update_oph(out, token);
+                });
+                if has_any {
+                    self.densify_oph(out);
+                }
+            }
+            MinHashStrategy::SuperMinHash => {
+                let sig = self.compute_super_minhash_from_text(text);
+                out.copy_from_slice(&sig.values);
+            }
+        }
+    }
+
     /// Same as [`Self::signature_u32_into`], assuming `out` is already filled with `u32::MAX`.
     #[inline]
     pub fn signature_u32_into_preinit(&self, text: &str, out: &mut [u32]) {

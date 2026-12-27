@@ -2,8 +2,10 @@ use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criteri
 use mithril_dedup::{
     lsh::LshIndex,
     minhash::{MinHashStrategy, MinHasher},
+    streaming::{StreamingConfig, StreamingProcessor},
     Deduplicator,
 };
+use std::io::Cursor;
 
 fn generate_documents(count: usize) -> Vec<String> {
     (0..count)
@@ -175,11 +177,42 @@ fn bench_throughput(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_streaming(c: &mut Criterion) {
+    let mut group = c.benchmark_group("streaming");
+    group.sample_size(10);
+
+    let docs = generate_documents_with_duplicates(10_000, 0.3);
+    let mut jsonl = String::with_capacity(docs.len() * 180);
+    for (i, doc) in docs.iter().enumerate() {
+        jsonl.push_str(&format!(
+            "{{\"id\":{},\"source\":\"commoncrawl\",\"score\":0.92,\"text\":\"{}\"}}\n",
+            i, doc
+        ));
+    }
+    let jsonl_bytes = jsonl.into_bytes();
+
+    group.throughput(Throughput::Elements(10_000));
+    group.bench_function("jsonl_10k_docs", |b| {
+        let config = StreamingConfig::for_size(20_000);
+        b.iter(|| {
+            let mut proc = StreamingProcessor::new(config.clone());
+            let mut out = Vec::with_capacity(jsonl_bytes.len());
+            let stats = proc
+                .process_stream(Cursor::new(black_box(&jsonl_bytes)), &mut out, "text")
+                .unwrap();
+            black_box((stats.unique, out.len()))
+        })
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_minhash,
     bench_lsh,
     bench_dedup_pipeline,
-    bench_throughput
+    bench_throughput,
+    bench_streaming
 );
 criterion_main!(benches);

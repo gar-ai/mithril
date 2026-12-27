@@ -34,13 +34,20 @@
 //! processor.save_index("index.mdi").unwrap();
 //! ```
 
-use crate::io::{IoError, JsonlReader, Result};
+use crate::io::{extract_jsonl_text, IoError, Result};
 use crate::lsh_bloom::{LshBloomBuilder, LshBloomIndex};
 use crate::minhash::MinHasher;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
+
+/// Bounded batch size for streaming parallel JSONL processing (~4k lines ≈ few MB in RAM).
+const STREAM_BATCH_SIZE: usize = 4096;
+
+/// Buffer size (256 KiB) for file readers/writers in streaming mode.
+const STREAM_IO_BUF_CAPACITY: usize = 256 * 1024;
 
 /// Configuration for streaming deduplication.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,6 +139,7 @@ pub struct StreamingProcessor {
     index: LshBloomIndex,
     hasher: MinHasher,
     stats: StreamingStats,
+    sig_buf: Vec<u64>,
 }
 
 impl StreamingProcessor {
@@ -146,75 +154,33 @@ impl StreamingProcessor {
             .build();
 
         let hasher = MinHasher::new(config.num_permutations);
+        let sig_buf = vec![0u64; config.num_permutations];
 
         Self {
             config,
             index,
             hasher,
             stats: StreamingStats::default(),
+            sig_buf,
         }
     }
 
     /// Process a JSONL file in streaming mode.
     ///
-    /// Reads documents one at a time, writes unique ones to output.
-    /// Original JSON structure is preserved for kept documents.
+    /// Reads bounded batches of documents, extracts text + MinHash signatures + LSH band hashes
+    /// in parallel across CPU cores, and updates Bloom filters in parallel across bands while
+    /// preserving exact deterministic input-order semantics and original JSON lines.
     pub fn process_jsonl<P: AsRef<Path>>(
         &mut self,
         input: P,
         output: P,
         text_field: &str,
     ) -> Result<StreamingStats> {
-        let start = std::time::Instant::now();
-
-        let reader = JsonlReader::new(input, text_field)?;
+        let in_file = File::open(input)?;
+        let reader = BufReader::with_capacity(STREAM_IO_BUF_CAPACITY, in_file);
         let out_file = File::create(output)?;
-        let mut writer = BufWriter::new(out_file);
-
-        // Note: We don't reset stats here to support incremental processing.
-        // Call reset() explicitly if you want to start fresh.
-
-        for result in reader {
-            let (doc, original_line) = result?;
-
-            self.stats.total += 1;
-
-            // Compute signature and check for duplicate
-            let signature = self.hasher.signature_from_text(&doc.text);
-            let is_duplicate = self.index.check_and_insert(&signature);
-
-            if is_duplicate {
-                self.stats.duplicates += 1;
-            } else {
-                self.stats.unique += 1;
-                // Write original line to preserve all fields
-                writeln!(writer, "{}", original_line)?;
-            }
-
-            // Progress reporting
-            if self.stats.total % self.config.report_interval == 0 {
-                let elapsed = start.elapsed().as_secs_f64();
-                eprintln!(
-                    "Processed {} docs ({} unique, {:.1}% dups) - {:.0} docs/sec",
-                    self.stats.total,
-                    self.stats.unique,
-                    self.stats.duplicates as f64 / self.stats.total as f64 * 100.0,
-                    self.stats.total as f64 / elapsed
-                );
-            }
-        }
-
-        writer.flush()?;
-
-        self.stats.elapsed_secs = start.elapsed().as_secs_f64();
-        self.stats.memory_bytes = self.index.memory_usage();
-        self.stats.duplicate_ratio = if self.stats.total > 0 {
-            self.stats.duplicates as f64 / self.stats.total as f64
-        } else {
-            0.0
-        };
-
-        Ok(self.stats.clone())
+        let writer = BufWriter::with_capacity(STREAM_IO_BUF_CAPACITY, out_file);
+        self.process_stream_inner(reader, writer, text_field, true)
     }
 
     /// Process documents from a reader, writing unique ones to a writer.
@@ -223,47 +189,178 @@ impl StreamingProcessor {
     pub fn process_stream<R, W>(
         &mut self,
         input: R,
-        mut output: W,
+        output: W,
         text_field: &str,
     ) -> Result<StreamingStats>
     where
         R: BufRead,
         W: Write,
     {
-        let start = std::time::Instant::now();
-        // Note: We don't reset stats here to support incremental processing.
-        // Call reset() explicitly if you want to start fresh.
+        self.process_stream_inner(input, output, text_field, false)
+    }
 
-        for (line_num, line_result) in input.lines().enumerate() {
-            let line = line_result?;
-            if line.trim().is_empty() {
-                continue;
+    /// Shared bounded-memory batched parallel streaming engine.
+    fn process_stream_inner<R, W>(
+        &mut self,
+        mut input: R,
+        mut output: W,
+        text_field: &str,
+        report_progress: bool,
+    ) -> Result<StreamingStats>
+    where
+        R: BufRead,
+        W: Write,
+    {
+        let start = std::time::Instant::now();
+        let num_bands = self.index.num_bands();
+        let num_perms = self.config.num_permutations;
+
+        // Reusable contiguous chunk buffer + (1-based line_num, start, end) offsets:
+        // zero per-line String heap allocations across the entire stream.
+        let mut chunk_buf: Vec<u8> = Vec::with_capacity(512 * 1024);
+        let mut batch: Vec<(usize, usize, usize)> = Vec::with_capacity(STREAM_BATCH_SIZE);
+        let mut line_num = 0usize;
+        let mut eof = false;
+
+        // Reusable flat buffer for batch band hashes: [doc * num_bands + band]
+        let mut band_hashes: Vec<u64> = Vec::new();
+
+        while !eof {
+            chunk_buf.clear();
+            batch.clear();
+            while batch.len() < STREAM_BATCH_SIZE {
+                let start_off = chunk_buf.len();
+                let n = input.read_until(b'\n', &mut chunk_buf)?;
+                if n == 0 {
+                    eof = true;
+                    break;
+                }
+                line_num += 1;
+                let mut end_off = start_off + n;
+                // Trim trailing CR/LF
+                while end_off > start_off
+                    && (chunk_buf[end_off - 1] == b'\n' || chunk_buf[end_off - 1] == b'\r')
+                {
+                    end_off -= 1;
+                }
+                if chunk_buf[start_off..end_off]
+                    .iter()
+                    .all(|b| b.is_ascii_whitespace())
+                {
+                    // Check for non-ASCII whitespace only if any byte >= 0x80; otherwise skip
+                    if chunk_buf[start_off..end_off].is_ascii() {
+                        chunk_buf.truncate(start_off);
+                        continue;
+                    }
+                }
+                let line_str = std::str::from_utf8(&chunk_buf[start_off..end_off]).map_err(|e| {
+                    IoError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                })?;
+                if line_str.trim().is_empty() {
+                    chunk_buf.truncate(start_off);
+                    continue;
+                }
+                batch.push((line_num, start_off, end_off));
             }
 
-            let json: serde_json::Value =
-                serde_json::from_str(&line).map_err(|e| IoError::Parse {
-                    line: line_num + 1,
-                    message: e.to_string(),
-                })?;
+            if batch.is_empty() {
+                break;
+            }
 
-            let text = json
-                .get(text_field)
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| IoError::MissingField {
-                    field: text_field.to_string(),
-                    line: line_num + 1,
-                })?;
+            let batch_len = batch.len();
 
-            self.stats.total += 1;
-
-            let signature = self.hasher.signature_from_text(text);
-            let is_duplicate = self.index.check_and_insert(&signature);
-
-            if is_duplicate {
-                self.stats.duplicates += 1;
+            if batch_len < 64 {
+                // Fast serial path for tiny batches (avoids Rayon dispatch overhead)
+                for &(ln, s, e) in &batch {
+                    // SAFETY: UTF-8 was validated when pushing `(ln, s, e)` above.
+                    let line = unsafe { std::str::from_utf8_unchecked(&chunk_buf[s..e]) };
+                    let text = extract_jsonl_text(line, text_field, ln)?;
+                    self.hasher.signature_u64_into(&text, &mut self.sig_buf);
+                    let is_dup = self.index.check_and_insert_values(&self.sig_buf);
+                    self.stats.total += 1;
+                    if is_dup {
+                        self.stats.duplicates += 1;
+                    } else {
+                        self.stats.unique += 1;
+                        output.write_all(&chunk_buf[s..e])?;
+                        output.write_all(b"\n")?;
+                    }
+                }
             } else {
-                self.stats.unique += 1;
-                writeln!(output, "{}", line)?;
+                // Stage 1: Parallel zero-DOM JSON text extraction + MinHash + band hashing
+                band_hashes.resize(batch_len * num_bands, 0);
+                let hasher = &self.hasher;
+                let index = &self.index;
+                let buf_ref: &[u8] = &chunk_buf;
+
+                let first_err: Option<IoError> = batch
+                    .par_iter()
+                    .zip(band_hashes.par_chunks_exact_mut(num_bands))
+                    .map_init(
+                        || vec![0u64; num_perms],
+                        |sig_buf, (&(ln, s, e), out_bands)| {
+                            // SAFETY: UTF-8 was validated when pushing `(ln, s, e)` above.
+                            let line = unsafe { std::str::from_utf8_unchecked(&buf_ref[s..e]) };
+                            match extract_jsonl_text(line, text_field, ln) {
+                                Ok(text) => {
+                                    hasher.signature_u64_into(&text, sig_buf);
+                                    index.hash_bands_into(sig_buf, out_bands);
+                                    None
+                                }
+                                Err(err) => Some((ln, err)),
+                            }
+                        },
+                    )
+                    .reduce(
+                        || None,
+                        |a, b| match (a, b) {
+                            (Some((la, ea)), Some((lb, eb))) => {
+                                if la <= lb {
+                                    Some((la, ea))
+                                } else {
+                                    Some((lb, eb))
+                                }
+                            }
+                            (Some(x), None) | (None, Some(x)) => Some(x),
+                            (None, None) => None,
+                        },
+                    )
+                    .map(|(_, e)| e);
+
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+
+                // Stage 2: Band-parallel Bloom filter check_and_set (exact sequential semantics)
+                let dups = self.index.check_and_insert_batch(&band_hashes, batch_len);
+
+                // Stage 3: Deterministic ordered output write + stats update
+                let prev_total = self.stats.total;
+                for (&(_, s, e), is_dup) in batch.iter().zip(dups) {
+                    self.stats.total += 1;
+                    if is_dup {
+                        self.stats.duplicates += 1;
+                    } else {
+                        self.stats.unique += 1;
+                        output.write_all(&chunk_buf[s..e])?;
+                        output.write_all(b"\n")?;
+                    }
+                }
+
+                if report_progress
+                    && self.config.report_interval > 0
+                    && (prev_total / self.config.report_interval)
+                        < (self.stats.total / self.config.report_interval)
+                {
+                    let elapsed = start.elapsed().as_secs_f64();
+                    eprintln!(
+                        "Processed {} docs ({} unique, {:.1}% dups) - {:.0} docs/sec",
+                        self.stats.total,
+                        self.stats.unique,
+                        self.stats.duplicates as f64 / self.stats.total as f64 * 100.0,
+                        self.stats.total as f64 / elapsed
+                    );
+                }
             }
         }
 
@@ -285,8 +382,8 @@ impl StreamingProcessor {
     /// Returns true if the document is a potential duplicate.
     /// The document is added to the index regardless.
     pub fn is_duplicate(&mut self, text: &str) -> bool {
-        let signature = self.hasher.signature_from_text(text);
-        self.index.check_and_insert(&signature)
+        self.hasher.signature_u64_into(text, &mut self.sig_buf);
+        self.index.check_and_insert_values(&self.sig_buf)
     }
 
     /// Get the current statistics.
@@ -391,6 +488,7 @@ impl StreamingProcessor {
 
         let index: LshBloomIndex = bincode_deserialize(&index_data.index)?;
         let hasher = MinHasher::new(index_data.config.num_permutations);
+        let sig_buf = vec![0u64; index_data.config.num_permutations];
 
         Ok(Self {
             config: index_data.config,
@@ -409,6 +507,7 @@ impl StreamingProcessor {
                 memory_bytes: 0,
                 elapsed_secs: 0.0,
             },
+            sig_buf,
         })
     }
 
@@ -512,7 +611,7 @@ pub fn deduplicate_parquet<P: AsRef<Path>>(
     // Read all documents (Parquet requires full read for schema)
     let (docs, schema) = read_parquet_full(&input, text_column)?;
 
-    let index = LshBloomBuilder::new()
+    let mut index = LshBloomBuilder::new()
         .num_permutations(config.num_permutations)
         .threshold(config.threshold)
         .expected_items(docs.len().max(config.expected_docs))
@@ -520,17 +619,29 @@ pub fn deduplicate_parquet<P: AsRef<Path>>(
         .build();
 
     let hasher = MinHasher::new(config.num_permutations);
+    let num_bands = index.num_bands();
+    let num_perms = config.num_permutations;
+    let num_docs = docs.len();
 
-    let mut unique_docs: Vec<RichDocument> = Vec::with_capacity(docs.len());
+    // Parallel MinHash + band hashing across all rows
+    let mut band_hashes = vec![0u64; num_docs * num_bands];
+    docs.par_iter()
+        .zip(band_hashes.par_chunks_exact_mut(num_bands))
+        .for_each_init(
+            || vec![0u64; num_perms],
+            |sig_buf, (doc, out_bands)| {
+                hasher.signature_u64_into(&doc.text, sig_buf);
+                index.hash_bands_into(sig_buf, out_bands);
+            },
+        );
+
+    // Band-parallel Bloom filter check_and_set preserving deterministic order
+    let dups = index.check_and_insert_batch(&band_hashes, num_docs);
+
+    let mut unique_docs: Vec<RichDocument> = Vec::with_capacity(num_docs);
     let mut stats = StreamingStats::default();
-    let mut index = index;
-
-    for doc in docs {
+    for (doc, is_duplicate) in docs.into_iter().zip(dups) {
         stats.total += 1;
-
-        let signature = hasher.signature_from_text(&doc.text);
-        let is_duplicate = index.check_and_insert(&signature);
-
         if is_duplicate {
             stats.duplicates += 1;
         } else {
@@ -868,5 +979,76 @@ mod tests {
         assert_eq!(loaded.stats().unique, 1);
         assert!(loaded.is_duplicate("Legacy document one"));
         assert!(!loaded.is_duplicate("Brand new document"));
+    }
+
+    #[test]
+    fn test_streaming_parallel_batch_parity_and_errors() {
+        // Build 300 docs (> 64 parallel threshold) with duplicates, escaped quotes, and extra fields
+        let mut jsonl = String::new();
+        let mut texts = Vec::new();
+        for i in 0..300 {
+            let text = if i % 3 == 0 && i >= 30 {
+                format!(
+                    "Document number {} with \"quotes\" and repeated content for parity check",
+                    i - 30
+                )
+            } else {
+                format!(
+                    "Document number {} with \"quotes\" and repeated content for parity check",
+                    i
+                )
+            };
+            let escaped = serde_json::to_string(&text).unwrap();
+            jsonl.push_str(&format!(
+                "{{\"id\":{},\"meta\":{{\"nested\":[1,2,3]}},\"text\":{}}}\n",
+                i, escaped
+            ));
+            texts.push(text);
+        }
+
+        let config = StreamingConfig::for_size(1_000);
+        let mut par_proc = StreamingProcessor::new(config.clone());
+        let mut out = Vec::new();
+        let par_stats = par_proc
+            .process_stream(Cursor::new(jsonl.as_bytes()), &mut out, "text")
+            .unwrap();
+
+        // Compare bit-for-bit against strictly sequential `is_duplicate`
+        let mut seq_proc = StreamingProcessor::new(config.clone());
+        let mut seq_unique = 0usize;
+        let mut seq_dups = 0usize;
+        for t in &texts {
+            if seq_proc.is_duplicate(t) {
+                seq_dups += 1;
+            } else {
+                seq_unique += 1;
+            }
+        }
+
+        assert_eq!(par_stats.total, 300);
+        assert_eq!(par_stats.unique, seq_unique);
+        assert_eq!(par_stats.duplicates, seq_dups);
+        assert_eq!(par_proc.index.to_bytes().unwrap(), seq_proc.index.to_bytes().unwrap());
+
+        // Verify deterministic first-line error reporting inside a parallel batch (> 64 lines)
+        let mut bad_jsonl = String::new();
+        for i in 0..80 {
+            if i == 25 {
+                bad_jsonl.push_str("{not valid json}\n");
+            } else if i == 50 {
+                bad_jsonl.push_str("{\"id\": 50}\n");
+            } else {
+                bad_jsonl.push_str(&format!("{{\"id\":{},\"text\":\"doc {}\"}}\n", i, i));
+            }
+        }
+        let mut err_proc = StreamingProcessor::new(config);
+        let mut err_out = Vec::new();
+        let err = err_proc
+            .process_stream(Cursor::new(bad_jsonl.as_bytes()), &mut err_out, "text")
+            .unwrap_err();
+        match err {
+            IoError::Parse { line, .. } => assert_eq!(line, 26),
+            other => panic!("Expected Parse error at line 26, got {:?}", other),
+        }
     }
 }
