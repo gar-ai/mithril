@@ -41,7 +41,7 @@ lz4_flex = "0.11"
 
 # Hashing
 xxhash-rust = { version = "0.8", features = ["xxh3", "xxh64"] }
-blake3 = "1"
+blake3 = { version = "1", features = ["rayon"] }
 hex = "0.4"
 
 # Encoding

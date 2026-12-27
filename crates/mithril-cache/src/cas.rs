@@ -3,13 +3,18 @@
 //! Stores content by its Blake3 hash, enabling deduplication and
 //! fast retrieval. Target: <10ms local lookup.
 
+use std::ffi::OsString;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use mithril_core::hashing::Blake3Hasher;
 use mithril_core::hashing::HashFunction;
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
+
+/// Monotonic counter for race-free unique atomic temp filenames.
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Errors that can occur in CAS operations.
 #[derive(Error, Debug)]
@@ -86,7 +91,21 @@ impl ContentStore {
     ///
     /// If content with this hash already exists, this is a no-op
     /// (content-addressable = idempotent puts).
+    ///
+    /// Writes atomically via a unique temporary file + rename so concurrent
+    /// readers never observe partial/torn writes. Does not invoke `fsync` on
+    /// every blob since compilation caches are recomputable; use
+    /// [`put_durable`](Self::put_durable) when power-loss durability is required.
     pub async fn put(&self, content: &[u8]) -> Result<String> {
+        self.put_inner(content, false)
+    }
+
+    /// Store content with `sync_all()` before atomic rename for power-loss durability.
+    pub async fn put_durable(&self, content: &[u8]) -> Result<String> {
+        self.put_inner(content, true)
+    }
+
+    fn put_inner(&self, content: &[u8], durable: bool) -> Result<String> {
         let address = self.compute_address(content);
         let path = self.address_to_path(&address);
 
@@ -95,19 +114,50 @@ impl ContentStore {
             return Ok(address);
         }
 
-        // Create parent directory
-        if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+        // Build a unique race-free temp path in the same directory so rename is atomic
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let temp_path = {
+            let mut s = OsString::with_capacity(path.as_os_str().len() + 32);
+            s.push(path.as_os_str());
+            s.push(format!(".{pid}.{seq}.tmp"));
+            PathBuf::from(s)
+        };
+
+        // Optimistically create the temp file first; only call create_dir_all on NotFound.
+        let mut file = match std::fs::File::create(&temp_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::File::create(&temp_path)?
+            }
+            Err(e) => return Err(CasError::Io(e)),
+        };
+
+        if let Err(e) = file.write_all(content) {
+            drop(file);
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(CasError::Io(e));
         }
 
-        // Write atomically via temp file + rename
-        let temp_path = path.with_extension("tmp");
-        let mut file = tokio::fs::File::create(&temp_path).await?;
-        file.write_all(content).await?;
-        file.sync_all().await?;
+        if durable {
+            if let Err(e) = file.sync_all() {
+                drop(file);
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(CasError::Io(e));
+            }
+        }
         drop(file);
 
-        tokio::fs::rename(&temp_path, &path).await?;
+        if let Err(e) = std::fs::rename(&temp_path, &path) {
+            let _ = std::fs::remove_file(&temp_path);
+            // If another concurrent writer won the race, the content is already present.
+            if !path.exists() {
+                return Err(CasError::Io(e));
+            }
+        }
 
         Ok(address)
     }
@@ -123,7 +173,7 @@ impl ContentStore {
     pub async fn get(&self, address: &str) -> Result<Option<Vec<u8>>> {
         let path = self.address_to_path(address);
 
-        match tokio::fs::read(&path).await {
+        match std::fs::read(&path) {
             Ok(data) => Ok(Some(data)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(CasError::Io(e)),
@@ -147,7 +197,7 @@ impl ContentStore {
     pub async fn delete(&self, address: &str) -> Result<bool> {
         let path = self.address_to_path(address);
 
-        match tokio::fs::remove_file(&path).await {
+        match std::fs::remove_file(&path) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(CasError::Io(e)),
@@ -164,27 +214,33 @@ impl ContentStore {
     pub async fn size(&self, address: &str) -> Result<Option<u64>> {
         let path = self.address_to_path(address);
 
-        match tokio::fs::metadata(&path).await {
+        match std::fs::metadata(&path) {
             Ok(meta) => Ok(Some(meta.len())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(CasError::Io(e)),
         }
     }
 
-    /// Convert an address to a filesystem path.
+    /// Convert an address to a filesystem path with a single allocation.
     ///
     /// Uses a two-level directory structure to avoid too many files
     /// in a single directory: `root/ab/cd/abcdef...`
     fn address_to_path(&self, address: &str) -> PathBuf {
-        // Use first 2 chars for first level, next 2 for second level
-        // This spreads files across 256 * 256 = 65536 directories
-        if address.len() >= 4 {
-            self.root
-                .join(&address[0..2])
-                .join(&address[2..4])
-                .join(address)
+        let root_os = self.root.as_os_str();
+        let sep = std::path::MAIN_SEPARATOR_STR;
+        // Fast single-allocation path construction for standard >= 4-byte ASCII hex addresses.
+        if address.len() >= 4 && address.is_ascii() {
+            let mut buf = OsString::with_capacity(root_os.len() + address.len() + 7);
+            buf.push(root_os);
+            buf.push(sep);
+            buf.push(&address[0..2]);
+            buf.push(sep);
+            buf.push(&address[2..4]);
+            buf.push(sep);
+            buf.push(address);
+            PathBuf::from(buf)
         } else {
-            // Fallback for short addresses (shouldn't happen with Blake3)
+            // Fallback for short/non-ASCII addresses (shouldn't happen with Blake3)
             self.root.join(address)
         }
     }

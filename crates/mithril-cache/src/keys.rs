@@ -21,10 +21,23 @@
 //!
 //! Caches are only shared when versions are compatible.
 
-use mithril_core::hashing::{Blake3Hasher, HashFunction};
+use mithril_core::hashing::blake3_hash_fast;
 use mithril_core::types::DType;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+
+/// Encode 16 bytes into a 32-character lowercase hex String with a single allocation.
+#[inline]
+fn encode_hex_16(bytes: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 32];
+    for (i, &b) in bytes.iter().enumerate() {
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    }
+    // SAFETY: `out` contains only ASCII hex digits from `HEX`.
+    unsafe { String::from_utf8_unchecked(out.to_vec()) }
+}
 
 /// A cache key that's portable across machines.
 ///
@@ -63,10 +76,7 @@ impl CacheKey {
     /// graph and want to generate a key.
     #[must_use]
     pub fn from_bytes(bytes: &[u8], inputs: Vec<InputSpec>, device: DeviceClass) -> Self {
-        let hasher = Blake3Hasher::new();
-        let hash = hasher.hash(bytes);
-        let mut graph_hash = [0u8; 32];
-        graph_hash.copy_from_slice(&hash[..32]);
+        let graph_hash = *blake3_hash_fast(bytes).as_bytes();
 
         Self {
             graph_hash,
@@ -75,27 +85,81 @@ impl CacheKey {
         }
     }
 
+    /// Stream canonical key bytes directly into a BLAKE3 hasher without heap allocation.
+    #[inline]
+    fn update_hasher(&self, hasher: &mut blake3::Hasher) {
+        hasher.update(&self.graph_hash);
+        hasher.update(&(self.inputs.len() as u32).to_le_bytes());
+        for input in &self.inputs {
+            input.update_hasher(hasher);
+        }
+        self.device.update_hasher(hasher);
+    }
+
     /// Convert to a storage key string.
     ///
     /// The storage key is a hex-encoded hash of the entire cache key,
     /// suitable for use as a filename or object key.
     #[must_use]
     pub fn to_storage_key(&self) -> String {
-        let hasher = Blake3Hasher::new();
+        let inputs_len: usize = self.inputs.iter().map(InputSpec::encoded_len).sum();
+        let total_len = 32 + 4 + inputs_len + self.device.encoded_len();
 
-        // Serialize the key deterministically
-        let serialized = self.to_bytes();
-        let hash = hasher.hash(&serialized);
+        // Fast stack-buffered path for keys <= 256 bytes: avoids constructing
+        // the 1912-byte streaming `blake3::Hasher` state on the stack.
+        let hash = if total_len <= 256 {
+            let mut buf = [0u8; 256];
+            let mut pos = 0usize;
+            buf[pos..pos + 32].copy_from_slice(&self.graph_hash);
+            pos += 32;
+            buf[pos..pos + 4].copy_from_slice(&(self.inputs.len() as u32).to_le_bytes());
+            pos += 4;
+            for input in &self.inputs {
+                buf[pos..pos + 4].copy_from_slice(&(input.shape.len() as u32).to_le_bytes());
+                pos += 4;
+                for &dim in &input.shape {
+                    buf[pos..pos + 8].copy_from_slice(&dim.to_le_bytes());
+                    pos += 8;
+                }
+                buf[pos] = dtype_to_u8(&input.dtype);
+                pos += 1;
+            }
+            match &self.device {
+                DeviceClass::CudaAny => {
+                    buf[pos] = 0;
+                    pos += 1;
+                }
+                DeviceClass::CudaCompute { major, minor } => {
+                    buf[pos] = 1;
+                    buf[pos + 1] = *major;
+                    buf[pos + 2] = *minor;
+                    pos += 3;
+                }
+                DeviceClass::Cpu => {
+                    buf[pos] = 2;
+                    pos += 1;
+                }
+            }
+            blake3::hash(&buf[..pos])
+        } else {
+            let mut hasher = blake3::Hasher::new();
+            self.update_hasher(&mut hasher);
+            hasher.finalize()
+        };
 
+        let bytes = hash.as_bytes();
         // Use first 16 bytes (32 hex chars) for reasonable length
-        hex::encode(&hash[..16])
+        let prefix: &[u8; 16] = bytes[..16].try_into().unwrap();
+        encode_hex_16(prefix)
     }
 
     /// Serialize the cache key to bytes.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        // Use a simple but deterministic serialization
-        let mut bytes = Vec::new();
+        // Pre-compute exact serialized size to perform a single allocation.
+        let inputs_len: usize = self.inputs.iter().map(InputSpec::encoded_len).sum();
+        let total_len = 32 + 4 + inputs_len + self.device.encoded_len();
+        let mut bytes = Vec::with_capacity(total_len);
 
         // Graph hash (32 bytes)
         bytes.extend_from_slice(&self.graph_hash);
@@ -105,11 +169,11 @@ impl CacheKey {
 
         // Each input spec
         for input in &self.inputs {
-            bytes.extend_from_slice(&input.to_bytes());
+            input.write_bytes(&mut bytes);
         }
 
         // Device class
-        bytes.extend_from_slice(&self.device.to_bytes());
+        self.device.write_bytes(&mut bytes);
 
         bytes
     }
@@ -202,21 +266,37 @@ impl InputSpec {
     }
 
     /// Serialize to bytes.
+    #[cfg(test)]
     fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::new();
-
-        // Number of dimensions (4 bytes)
-        bytes.extend_from_slice(&(self.shape.len() as u32).to_le_bytes());
-
-        // Each dimension (8 bytes each, i64)
-        for &dim in &self.shape {
-            bytes.extend_from_slice(&dim.to_le_bytes());
-        }
-
-        // Dtype (1 byte)
-        bytes.push(dtype_to_u8(&self.dtype));
-
+        let mut bytes = Vec::with_capacity(self.encoded_len());
+        self.write_bytes(&mut bytes);
         bytes
+    }
+
+    /// Exact encoded byte length.
+    #[inline]
+    fn encoded_len(&self) -> usize {
+        4 + self.shape.len() * 8 + 1
+    }
+
+    /// Append canonical bytes directly into `out`.
+    #[inline]
+    fn write_bytes(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(self.shape.len() as u32).to_le_bytes());
+        for &dim in &self.shape {
+            out.extend_from_slice(&dim.to_le_bytes());
+        }
+        out.push(dtype_to_u8(&self.dtype));
+    }
+
+    /// Stream canonical bytes into a BLAKE3 hasher.
+    #[inline]
+    fn update_hasher(&self, hasher: &mut blake3::Hasher) {
+        hasher.update(&(self.shape.len() as u32).to_le_bytes());
+        for &dim in &self.shape {
+            hasher.update(&dim.to_le_bytes());
+        }
+        hasher.update(&[dtype_to_u8(&self.dtype)]);
     }
 
     /// Deserialize from bytes. Returns the spec and number of bytes consumed.
@@ -317,11 +397,45 @@ impl DeviceClass {
     }
 
     /// Serialize to bytes.
+    #[cfg(test)]
     fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.encoded_len());
+        self.write_bytes(&mut bytes);
+        bytes
+    }
+
+    /// Exact encoded byte length.
+    #[inline]
+    fn encoded_len(&self) -> usize {
         match self {
-            Self::CudaAny => vec![0],
-            Self::CudaCompute { major, minor } => vec![1, *major, *minor],
-            Self::Cpu => vec![2],
+            Self::CudaAny | Self::Cpu => 1,
+            Self::CudaCompute { .. } => 3,
+        }
+    }
+
+    /// Append canonical bytes directly into `out`.
+    #[inline]
+    fn write_bytes(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::CudaAny => out.push(0),
+            Self::CudaCompute { major, minor } => out.extend_from_slice(&[1, *major, *minor]),
+            Self::Cpu => out.push(2),
+        }
+    }
+
+    /// Stream canonical bytes into a BLAKE3 hasher.
+    #[inline]
+    fn update_hasher(&self, hasher: &mut blake3::Hasher) {
+        match self {
+            Self::CudaAny => {
+                hasher.update(&[0]);
+            }
+            Self::CudaCompute { major, minor } => {
+                hasher.update(&[1, *major, *minor]);
+            }
+            Self::Cpu => {
+                hasher.update(&[2]);
+            }
         }
     }
 
@@ -373,13 +487,9 @@ impl Version {
     /// Parse version from string like "2.1.0" or "2.1".
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
-        let parts: Vec<&str> = s.split('.').collect();
-        if parts.len() < 2 {
-            return None;
-        }
-
-        let major = parts[0].parse().ok()?;
-        let minor = parts[1].parse().ok()?;
+        let mut parts = s.split('.');
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next()?.parse().ok()?;
 
         Some(Self { major, minor })
     }
@@ -393,11 +503,17 @@ impl Version {
     }
 
     /// Serialize to bytes.
+    #[cfg(test)]
     fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(4);
-        bytes.extend_from_slice(&self.major.to_le_bytes());
-        bytes.extend_from_slice(&self.minor.to_le_bytes());
-        bytes
+        self.to_le_bytes_array().to_vec()
+    }
+
+    /// Serialize to stack bytes.
+    #[inline]
+    fn to_le_bytes_array(&self) -> [u8; 4] {
+        let maj = self.major.to_le_bytes();
+        let min = self.minor.to_le_bytes();
+        [maj[0], maj[1], min[0], min[1]]
     }
 
     /// Deserialize from bytes.
@@ -477,32 +593,32 @@ impl EnvironmentVersions {
         true
     }
 
+    /// Stream canonical bytes directly into a BLAKE3 hasher without allocation.
+    #[inline]
+    fn update_hasher(&self, hasher: &mut blake3::Hasher) {
+        for opt in [&self.torch, &self.cuda, &self.triton] {
+            if let Some(v) = opt {
+                let mut buf = [0u8; 5];
+                buf[0] = 1;
+                buf[1..5].copy_from_slice(&v.to_le_bytes_array());
+                hasher.update(&buf);
+            } else {
+                hasher.update(&[0]);
+            }
+        }
+    }
+
     /// Serialize to bytes.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(15);
 
-        // Torch version
-        if let Some(v) = &self.torch {
-            bytes.push(1);
-            bytes.extend_from_slice(&v.to_bytes());
-        } else {
-            bytes.push(0);
-        }
-
-        // CUDA version
-        if let Some(v) = &self.cuda {
-            bytes.push(1);
-            bytes.extend_from_slice(&v.to_bytes());
-        } else {
-            bytes.push(0);
-        }
-
-        // Triton version
-        if let Some(v) = &self.triton {
-            bytes.push(1);
-            bytes.extend_from_slice(&v.to_bytes());
-        } else {
-            bytes.push(0);
+        for opt in [&self.torch, &self.cuda, &self.triton] {
+            if let Some(v) = opt {
+                bytes.push(1);
+                bytes.extend_from_slice(&v.to_le_bytes_array());
+            } else {
+                bytes.push(0);
+            }
         }
 
         bytes
@@ -531,7 +647,7 @@ impl VersionedCacheKey {
     #[must_use]
     pub fn is_compatible_with(&self, other: &Self) -> bool {
         // Base keys must match exactly
-        if self.key.to_storage_key() != other.key.to_storage_key() {
+        if self.key != other.key {
             return false;
         }
 
@@ -547,13 +663,13 @@ impl VersionedCacheKey {
     /// Convert to storage key string (includes version hash).
     #[must_use]
     pub fn to_storage_key(&self) -> String {
-        let hasher = Blake3Hasher::new();
+        let mut hasher = blake3::Hasher::new();
+        self.key.update_hasher(&mut hasher);
+        self.versions.update_hasher(&mut hasher);
 
-        let mut bytes = self.key.to_bytes();
-        bytes.extend_from_slice(&self.versions.to_bytes());
-
-        let hash = hasher.hash(&bytes);
-        hex::encode(&hash[..16])
+        let hash = hasher.finalize();
+        let prefix: &[u8; 16] = hash.as_bytes()[..16].try_into().unwrap();
+        encode_hex_16(prefix)
     }
 }
 
@@ -597,9 +713,9 @@ pub fn normalize_path(path: &str) -> String {
     }
 
     // Fall back to hashing the entire path
-    let hasher = Blake3Hasher::new();
-    let hash = hasher.hash(path.to_string_lossy().as_bytes());
-    format!("path_{}", hex::encode(&hash[..8]))
+    let hash = blake3::hash(path.to_string_lossy().as_bytes());
+    let hex_full = hash.to_hex();
+    format!("path_{}", &hex_full.as_str()[..16])
 }
 
 /// Normalize source code by removing or hashing file paths.
@@ -608,54 +724,61 @@ pub fn normalize_path(path: &str) -> String {
 /// with normalized versions, enabling cache sharing.
 #[must_use]
 pub fn normalize_source(source: &str) -> String {
-    // Common path patterns to look for (simplified regex-like matching)
-    // Pattern: File paths starting with / or drive letter
-    let lines: Vec<&str> = source.lines().collect();
-    let normalized_lines: Vec<String> = lines.iter().map(|line| normalize_line(line)).collect();
-
-    normalized_lines.join("\n")
+    let mut out = String::with_capacity(source.len());
+    let mut first = true;
+    for line in source.lines() {
+        if !first {
+            out.push('\n');
+        }
+        first = false;
+        normalize_line_into(line, &mut out);
+    }
+    out
 }
 
-/// Normalize a single line of source code.
-fn normalize_line(line: &str) -> String {
-    // Look for quoted path strings
-    let mut result = String::new();
+/// Normalize a single line of source code, appending directly to `result`.
+fn normalize_line_into(line: &str, result: &mut String) {
+    // Fast path: if line contains no quotes, no path string can exist.
+    if !line.as_bytes().iter().any(|&b| b == b'"' || b == b'\'') {
+        result.push_str(line);
+        return;
+    }
+
     let mut in_string = false;
     let mut string_char = '"';
-    let mut current_string = String::new();
-    let chars = line.chars();
+    let mut string_start = 0usize;
+    let mut prev_backslash = false;
 
-    for c in chars {
+    for (byte_idx, c) in line.char_indices() {
         if !in_string {
             if c == '"' || c == '\'' {
                 in_string = true;
                 string_char = c;
-                current_string.clear();
+                string_start = byte_idx + 1;
+                prev_backslash = false;
                 result.push(c);
             } else {
                 result.push(c);
             }
-        } else if c == string_char && !current_string.ends_with('\\') {
-            // End of string - check if it looks like a path
-            if looks_like_path(&current_string) {
-                let normalized = normalize_path(&current_string);
+        } else if c == string_char && !prev_backslash {
+            let current_string = &line[string_start..byte_idx];
+            if looks_like_path(current_string) {
+                let normalized = normalize_path(current_string);
                 result.push_str(&normalized);
             } else {
-                result.push_str(&current_string);
+                result.push_str(current_string);
             }
             result.push(c);
             in_string = false;
         } else {
-            current_string.push(c);
+            prev_backslash = c == '\\';
         }
     }
 
     // Handle unterminated strings
     if in_string {
-        result.push_str(&current_string);
+        result.push_str(&line[string_start..]);
     }
-
-    result
 }
 
 /// Check if a string looks like a file path.

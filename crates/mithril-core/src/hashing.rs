@@ -41,6 +41,28 @@ impl HashFunction for XxHash3 {
     }
 }
 
+/// Minimum payload size (128 KiB) to use BLAKE3's parallel Merkle-tree Rayon hasher.
+const BLAKE3_RAYON_THRESHOLD: usize = 128 * 1024;
+
+#[cold]
+#[inline(never)]
+fn blake3_hash_rayon(data: &[u8]) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_rayon(data);
+    hasher.finalize()
+}
+
+/// Fast BLAKE3 hash helper using SIMD single-thread for small payloads and
+/// parallel Merkle-tree hashing via Rayon for large payloads (>= 128 KiB).
+#[inline]
+pub fn blake3_hash_fast(data: &[u8]) -> blake3::Hash {
+    if data.len() >= BLAKE3_RAYON_THRESHOLD {
+        blake3_hash_rayon(data)
+    } else {
+        blake3::hash(data)
+    }
+}
+
 /// Blake3 hasher - cryptographically secure, still fast.
 pub struct Blake3Hasher;
 
@@ -49,6 +71,13 @@ impl Blake3Hasher {
     #[must_use]
     pub fn new() -> Self {
         Self
+    }
+
+    /// Hash data directly into a stack-allocated 32-byte array without heap allocation.
+    #[inline]
+    #[must_use]
+    pub fn hash_array(&self, data: &[u8]) -> [u8; 32] {
+        *blake3_hash_fast(data).as_bytes()
     }
 }
 
@@ -60,11 +89,15 @@ impl Default for Blake3Hasher {
 
 impl HashFunction for Blake3Hasher {
     fn hash(&self, data: &[u8]) -> Vec<u8> {
-        blake3::hash(data).as_bytes().to_vec()
+        blake3_hash_fast(data).as_bytes().to_vec()
+    }
+
+    fn hash_hex(&self, data: &[u8]) -> String {
+        blake3_hash_fast(data).to_hex().as_str().to_owned()
     }
 
     fn hash_u64(&self, data: &[u8]) -> u64 {
-        let hash = blake3::hash(data);
+        let hash = blake3_hash_fast(data);
         let bytes = hash.as_bytes();
         u64::from_le_bytes([
             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],

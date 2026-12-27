@@ -3,10 +3,94 @@
 //! Implements Least Recently Used (LRU) eviction to keep the cache
 //! within size limits while maximizing cache hit rates.
 
+use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+
+/// Sentinel index for empty intrusive doubly-linked list links.
+const NONE: u32 = u32::MAX;
+
+/// Fast per-instance seeded hasher (FxHash-style 64-bit word mixing with random seed).
+///
+/// ~4x faster than SipHash-1-3 on short cache keys while retaining per-map randomization.
+#[derive(Clone)]
+struct FastBuildHasher {
+    seed: u64,
+}
+
+impl FastBuildHasher {
+    fn new() -> Self {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(0x9e37_79b9_7f4a_7c15);
+        Self {
+            seed: h.finish() | 1,
+        }
+    }
+}
+
+struct FastHasher {
+    hash: u64,
+}
+
+impl FastHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn add_word(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash ^ (self.hash >> 32)
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let word = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            self.add_word(word);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let word = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64;
+            self.add_word(word);
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let word = u16::from_ne_bytes(bytes[..2].try_into().unwrap()) as u64;
+            self.add_word(word);
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.add_word(b as u64);
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_word(i as u64);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_word(i);
+    }
+}
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher { hash: self.seed }
+    }
+}
 
 /// A cache entry with metadata for eviction decisions.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -53,18 +137,18 @@ impl CacheEntry {
     }
 }
 
-/// Node in the LRU linked list.
-#[allow(dead_code)]
+/// Intrusive doubly-linked list node stored in a contiguous slab.
 struct LruNode {
-    key: String,
-    prev: Option<String>,
-    next: Option<String>,
+    entry: CacheEntry,
+    prev: u32,
+    next: u32,
 }
 
 /// LRU cache with size-based eviction.
 ///
-/// Tracks cache entries and their access patterns to evict
-/// least-recently-used entries when the cache exceeds its size limit.
+/// Uses a contiguous slab-allocated intrusive doubly-linked list paired with
+/// a single fast-hashed index map for O(1) lookup, promotion, eviction, and
+/// statistics without per-access allocations or redundant map probes.
 ///
 /// # Example
 ///
@@ -90,14 +174,18 @@ pub struct LruCache {
     max_size_bytes: u64,
     /// Current cache size in bytes.
     current_size: u64,
-    /// Cache entries by key.
-    entries: HashMap<String, CacheEntry>,
-    /// LRU ordering: nodes keyed by entry key.
-    nodes: HashMap<String, LruNode>,
-    /// Head of LRU list (most recently used).
-    head: Option<String>,
-    /// Tail of LRU list (least recently used).
-    tail: Option<String>,
+    /// Incremental total hit count across live entries for O(1) stats().
+    total_hits: u64,
+    /// Map from key to slab slot index.
+    index: HashMap<String, u32, FastBuildHasher>,
+    /// Contiguous slab of intrusive list nodes (Option<LruNode> uses String niche).
+    slots: Vec<Option<LruNode>>,
+    /// Recycled slot indices.
+    free_list: Vec<u32>,
+    /// Head of LRU list (most recently used), or `NONE`.
+    head: u32,
+    /// Tail of LRU list (least recently used), or `NONE`.
+    tail: u32,
 }
 
 impl LruCache {
@@ -107,10 +195,12 @@ impl LruCache {
         Self {
             max_size_bytes,
             current_size: 0,
-            entries: HashMap::new(),
-            nodes: HashMap::new(),
-            head: None,
-            tail: None,
+            total_hits: 0,
+            index: HashMap::with_hasher(FastBuildHasher::new()),
+            slots: Vec::new(),
+            free_list: Vec::new(),
+            head: NONE,
+            tail: NONE,
         }
     }
 
@@ -129,42 +219,42 @@ impl LruCache {
     /// Get the number of entries in the cache.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.index.len()
     }
 
     /// Check if the cache is empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.index.is_empty()
     }
 
     /// Get an entry by key, updating its access time.
     pub fn get(&mut self, key: &str) -> Option<&CacheEntry> {
-        if self.entries.contains_key(key) {
-            // Move to front (most recently used)
-            self.move_to_front(key);
+        let &idx = self.index.get(key)?;
 
-            // Update access time and hit count
-            if let Some(entry) = self.entries.get_mut(key) {
-                entry.record_access();
-            }
-
-            self.entries.get(key)
-        } else {
-            None
+        // Promote to head in O(1) with zero allocations or extra map lookups.
+        if idx != self.head {
+            self.detach(idx);
+            self.attach_head(idx);
         }
+
+        self.total_hits += 1;
+        let node = self.slots[idx as usize].as_mut().unwrap();
+        node.entry.record_access();
+        Some(&node.entry)
     }
 
     /// Check if an entry exists without updating access time.
     #[must_use]
     pub fn contains(&self, key: &str) -> bool {
-        self.entries.contains_key(key)
+        self.index.contains_key(key)
     }
 
     /// Peek at an entry without updating its access time.
     #[must_use]
     pub fn peek(&self, key: &str) -> Option<&CacheEntry> {
-        self.entries.get(key)
+        let &idx = self.index.get(key)?;
+        self.slots[idx as usize].as_ref().map(|n| &n.entry)
     }
 
     /// Put an entry into the cache.
@@ -175,24 +265,47 @@ impl LruCache {
     ///
     /// Returns a list of evicted keys.
     pub fn put(&mut self, entry: CacheEntry) -> Vec<String> {
-        let key = entry.key.clone();
         let size = entry.size;
+        let entry_hits = entry.hit_count;
 
-        // If entry already exists, remove it first
-        if let Some(old) = self.entries.remove(&key) {
-            self.current_size -= old.size;
-            self.remove_node(&key);
+        // Fast in-place update if key already exists (avoids map remove+reinsert & key clone).
+        if let Some(&existing_idx) = self.index.get(&entry.key) {
+            self.detach(existing_idx);
+            let old_node = self.slots[existing_idx as usize].as_mut().unwrap();
+            self.current_size -= old_node.entry.size;
+            self.total_hits -= old_node.entry.hit_count;
+            old_node.entry = entry;
+
+            let evicted = self.evict_if_needed(size);
+
+            self.current_size += size;
+            self.total_hits += entry_hits;
+            self.attach_head(existing_idx);
+            return evicted;
         }
 
-        // Evict entries if needed
+        // Evict least-recently-used entries if needed
         let evicted = self.evict_if_needed(size);
 
-        // Add the new entry
-        self.entries.insert(key.clone(), entry);
-        self.current_size += size;
+        // Allocate a slab slot (reuse free slot if available)
+        let idx = if let Some(free_idx) = self.free_list.pop() {
+            free_idx
+        } else {
+            let next = self.slots.len() as u32;
+            debug_assert!(next != NONE, "LRU slab capacity exceeded");
+            self.slots.push(None);
+            next
+        };
 
-        // Add to front of LRU list
-        self.add_to_front(&key);
+        self.index.insert(entry.key.clone(), idx);
+        self.slots[idx as usize] = Some(LruNode {
+            entry,
+            prev: NONE,
+            next: NONE,
+        });
+        self.current_size += size;
+        self.total_hits += entry_hits;
+        self.attach_head(idx);
 
         evicted
     }
@@ -201,45 +314,46 @@ impl LruCache {
     ///
     /// Returns the removed entry if it existed.
     pub fn remove(&mut self, key: &str) -> Option<CacheEntry> {
-        if let Some(entry) = self.entries.remove(key) {
-            self.current_size -= entry.size;
-            self.remove_node(key);
-            Some(entry)
-        } else {
-            None
-        }
+        let idx = self.index.remove(key)?;
+        self.detach(idx);
+        let node = self.slots[idx as usize].take().unwrap();
+        self.free_list.push(idx);
+        self.current_size -= node.entry.size;
+        self.total_hits -= node.entry.hit_count;
+        Some(node.entry)
     }
 
     /// Clear all entries from the cache.
     pub fn clear(&mut self) {
-        self.entries.clear();
-        self.nodes.clear();
-        self.head = None;
-        self.tail = None;
+        self.index.clear();
+        self.slots.clear();
+        self.free_list.clear();
+        self.head = NONE;
+        self.tail = NONE;
         self.current_size = 0;
+        self.total_hits = 0;
     }
 
     /// Get all keys in LRU order (most recent first).
     #[must_use]
     pub fn keys_lru_order(&self) -> Vec<String> {
-        let mut keys = Vec::with_capacity(self.entries.len());
-        let mut current = self.head.clone();
+        let mut keys = Vec::with_capacity(self.index.len());
+        let mut current = self.head;
 
-        while let Some(key) = current {
-            keys.push(key.clone());
-            current = self.nodes.get(&key).and_then(|n| n.next.clone());
+        while current != NONE {
+            let node = self.slots[current as usize].as_ref().unwrap();
+            keys.push(node.entry.key.clone());
+            current = node.next;
         }
 
         keys
     }
 
-    /// Get cache statistics.
+    /// Get cache statistics in O(1).
     #[must_use]
     pub fn stats(&self) -> CacheStats {
-        let total_hits: u64 = self.entries.values().map(|e| e.hit_count).sum();
-
         CacheStats {
-            entry_count: self.entries.len(),
+            entry_count: self.index.len(),
             current_size_bytes: self.current_size,
             max_size_bytes: self.max_size_bytes,
             utilization: if self.max_size_bytes > 0 {
@@ -247,7 +361,7 @@ impl LruCache {
             } else {
                 0.0
             },
-            total_hits,
+            total_hits: self.total_hits,
         }
     }
 
@@ -255,84 +369,71 @@ impl LruCache {
     ///
     /// Returns a list of evicted keys.
     fn evict_if_needed(&mut self, needed_bytes: u64) -> Vec<String> {
-        let mut evicted = Vec::new();
-
         // If the single entry is bigger than max, we still add it
         // but evict everything else first
         let target = self.max_size_bytes.saturating_sub(needed_bytes);
+        if self.current_size <= target {
+            return Vec::new();
+        }
 
-        while self.current_size > target {
-            if let Some(key) = self.tail.clone() {
-                if let Some(entry) = self.entries.remove(&key) {
-                    self.current_size -= entry.size;
-                    self.remove_node(&key);
-                    evicted.push(key);
-                } else {
-                    break;
-                }
-            } else {
-                break;
-            }
+        let mut evicted = Vec::new();
+
+        while self.current_size > target && self.tail != NONE {
+            let tail_idx = self.tail;
+            self.detach(tail_idx);
+            let node = self.slots[tail_idx as usize].take().unwrap();
+            self.free_list.push(tail_idx);
+            self.index.remove(&node.entry.key);
+            self.current_size -= node.entry.size;
+            self.total_hits -= node.entry.hit_count;
+            evicted.push(node.entry.key);
         }
 
         evicted
     }
 
-    /// Add a key to the front of the LRU list.
-    fn add_to_front(&mut self, key: &str) {
-        let node = LruNode {
-            key: key.to_string(),
-            prev: None,
-            next: self.head.clone(),
+    /// Detach `idx` from the intrusive doubly-linked list.
+    #[inline]
+    fn detach(&mut self, idx: u32) {
+        let (prev, next) = {
+            let node = self.slots[idx as usize].as_mut().unwrap();
+            let p = node.prev;
+            let n = node.next;
+            node.prev = NONE;
+            node.next = NONE;
+            (p, n)
         };
 
-        if let Some(old_head) = &self.head {
-            if let Some(old_node) = self.nodes.get_mut(old_head) {
-                old_node.prev = Some(key.to_string());
-            }
+        if prev != NONE {
+            self.slots[prev as usize].as_mut().unwrap().next = next;
+        } else {
+            self.head = next;
         }
 
-        self.nodes.insert(key.to_string(), node);
-        self.head = Some(key.to_string());
-
-        if self.tail.is_none() {
-            self.tail = Some(key.to_string());
-        }
-    }
-
-    /// Remove a key from the LRU list.
-    fn remove_node(&mut self, key: &str) {
-        if let Some(node) = self.nodes.remove(key) {
-            // Update prev node's next pointer
-            if let Some(prev_key) = &node.prev {
-                if let Some(prev_node) = self.nodes.get_mut(prev_key) {
-                    prev_node.next = node.next.clone();
-                }
-            } else {
-                // This was the head
-                self.head = node.next.clone();
-            }
-
-            // Update next node's prev pointer
-            if let Some(next_key) = &node.next {
-                if let Some(next_node) = self.nodes.get_mut(next_key) {
-                    next_node.prev = node.prev.clone();
-                }
-            } else {
-                // This was the tail
-                self.tail = node.prev.clone();
-            }
+        if next != NONE {
+            self.slots[next as usize].as_mut().unwrap().prev = prev;
+        } else {
+            self.tail = prev;
         }
     }
 
-    /// Move a key to the front of the LRU list.
-    fn move_to_front(&mut self, key: &str) {
-        if self.head.as_deref() == Some(key) {
-            return; // Already at front
+    /// Attach a detached node `idx` at the head (most recently used) of the list.
+    #[inline]
+    fn attach_head(&mut self, idx: u32) {
+        let old_head = self.head;
+        {
+            let node = self.slots[idx as usize].as_mut().unwrap();
+            node.prev = NONE;
+            node.next = old_head;
         }
 
-        self.remove_node(key);
-        self.add_to_front(key);
+        if old_head != NONE {
+            self.slots[old_head as usize].as_mut().unwrap().prev = idx;
+        } else {
+            self.tail = idx;
+        }
+
+        self.head = idx;
     }
 }
 
